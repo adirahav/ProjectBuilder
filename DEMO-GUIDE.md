@@ -50,7 +50,7 @@ npm --prefix frontend run dev                            # port 5173
 
 Show:
 - `docs/PRD.md` briefly (the requirements — passengers request seats, admins manage everything)
-- `raw_from_ai_studio/` design files briefly
+- `design-source/` design files briefly
 - The seat-status color coding: available / pending / taken / reserved
 
 ### Run the Orchestrator (3 min)

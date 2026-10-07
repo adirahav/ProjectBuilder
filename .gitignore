@@ -13,6 +13,11 @@ dist-ssr
 backend/*/public
 *.local
 
+# Throwaway install of the packaged tool (npm run test-package) — a full
+# test/example project, never this repo's own content.
+/sandbox/
+*.tgz
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -38,7 +43,7 @@ frontend/node_modules
 backend/node_modules
 
 # Design
-raw_from_ai_studio
+design-source
 
 # HUMAN-TODO
 HUMAN-TODO.md
@@ -61,9 +66,30 @@ backend/*/.env.production
 # Single-instance lock for task-builder.js -- machine/process-specific, never committed.
 .task-builder.lock
 
-# Live agent-status feed for the dashboard -- changes every second, never committed.
-docs/agent-status.json
-
-# Records which port ensureFrontendDevServerRunning() actually bound on this
-# machine (see task-builder.js) -- machine/process-specific, never committed.
-docs/frontend-dev-server.port
+# Generated test-run output — templates/ is the real, pristine template
+# source (tracked in git); development/dev-server.js bootstrap-copies it to
+# these exact root paths so NEW-PROJECT-SETUP-PROMPT.md/task-builder.js can
+# read and fill them in place, same as always. Everything below is just the
+# disposable local result of one test run, regenerated fresh from
+# templates/ on demand -- never the thing actually being versioned. /docs/
+# covers PRD.md (bootstrap-copied) plus every build artifact under docs/
+# (agent-status.json, frontend-dev-server.port, agent-reports/, cost/,
+# design/, task-state/, LAST_PLAN.md, api-contract/, ...) -- none of it
+# belongs at this repo's own root either way.
+/docs/
+/.claude/
+/.doc/
+/.rule/
+/agents/
+/AGENTS.md
+/.plan/
+/team-members.json
+/backend/.env.shared.example
+/frontend/.env.example
+/orchestrator.config.json
+/.setup-config.json
+/.setup-config.draft.json
+/.models-submitted
+/.setup-progress.md
+/.setup-chat-session-id
+/development/agent-dashboard/assets/audio/_elevenlabs.txt

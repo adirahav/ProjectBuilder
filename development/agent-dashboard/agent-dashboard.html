@@ -186,13 +186,14 @@
     padding: 18px 20px;
     flex-shrink: 0;
   }
-  /* padding-right reserves room for #sound-toggle, a `position: fixed`
-     element that floats on top of this line (z-index 50) instead of taking
-     up space in normal document flow — without this, the label's own
-     nowrap/ellipsis truncation has no idea the button is there, so it
-     renders text right up to the card's real edge and the button just
-     visually covers/cuts off whatever ends up underneath it. */
-  #status-card .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 170px; }
+  /* No right padding: #sound-toggle used to float over this line, but it now
+     lives in #dashboard-toolbar above the card, so the task name can use the
+     card's full width before the ellipsis kicks in. */
+  /* Sound wanted but the browser hasn't allowed it yet (needs one click). */
+  #sound-toggle.needs-gesture { border-color: #e0b341; color: #e0b341; animation: sound-pulse 1.6s ease-in-out infinite; }
+  @keyframes sound-pulse { 50% { box-shadow: 0 0 0 4px rgba(224, 179, 65, 0.25); } }
+  @media (prefers-reduced-motion: reduce) { #sound-toggle.needs-gesture { animation: none; } }
+  #status-card .label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status-card .agent-line { font-size: 20px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
   .sidebar-avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; }
   #status-card .message { margin-top: 10px; font-size: 14px; color: var(--text); line-height: 1.5; }
@@ -338,6 +339,7 @@
     font-size: 12px; line-height: 1.5;
     padding: 8px 0;
     border-bottom: 1px solid var(--border);
+    white-space: pre-wrap; /* keeps line breaks in orchestrator messages (e.g. the APK one) */
   }
   .chat-log-entry:last-child { border-bottom: none; }
   .chat-log-time { color: var(--dim); font-size: 10px; margin-bottom: 2px; }
@@ -355,6 +357,15 @@
   }
   .chat-note-run-btn:hover:not(:disabled) { background: rgba(240, 180, 41, 0.28); }
   .chat-note-run-btn:disabled { opacity: 0.4; cursor: default; border-color: var(--border); background: none; }
+  .chat-note-delete-btn {
+    font-size: 10px; padding: 2px 8px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: none; color: var(--dim);
+    cursor: pointer;
+  }
+  .chat-note-delete-btn:hover:not(:disabled) { color: var(--text); border-color: #e57373; }
+  .chat-note-delete-btn.armed { color: #e57373; border-color: #e57373; background: rgba(229, 115, 115, 0.12); }
+  .chat-note-delete-btn:disabled { opacity: 0.5; cursor: default; }
   #chat-history-toggle {
     display: block; width: 100%; text-align: left;
     background: none; border: none; border-bottom: 1px solid var(--border);
@@ -369,6 +380,21 @@
     font-size: 10px; font-weight: 700; vertical-align: middle;
   }
   #chat-controls { display: flex; gap: 6px; flex-shrink: 0; margin-top: 10px; }
+  /* Images pasted/dropped into the chat box, waiting to be sent. */
+  #chat-attachments { display: flex; flex-wrap: wrap; gap: 8px; flex-shrink: 0; margin-top: 10px; }
+  #chat-attachments:empty { display: none; }
+  .chat-attachment-thumb { position: relative; }
+  .chat-attachment-thumb img { display: block; height: 64px; max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+  .chat-attachment-thumb button {
+    position: absolute; top: -6px; right: -6px;
+    width: 18px; height: 18px; padding: 0; line-height: 16px;
+    border-radius: 50%; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); font-size: 10px; cursor: pointer;
+  }
+  #panel-chat.drag-over { outline: 2px dashed var(--orchestrator); outline-offset: -4px; }
+  /* Images sent with a note, shown in the chat log; click opens full size. */
+  .chat-log-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chat-log-images img { height: 80px; max-width: 160px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); cursor: zoom-in; }
   #chat-text {
     flex: 1; min-width: 0;
     font-size: 13px;
@@ -401,6 +427,35 @@
     background: rgba(0, 0, 0, 0.6);
   }
   #plan-view-overlay.active { display: flex; }
+  /* The docked Design panel is squeezed into a fraction of the right
+     column — nowhere near enough to actually judge a real page layout.
+     This overlay just gives the same mockup iframe almost the whole
+     viewport instead. */
+  #mockup-zoom-overlay {
+    position: fixed; inset: 0; z-index: 200;
+    display: none;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.7);
+  }
+  #mockup-zoom-overlay.active { display: flex; }
+  #mockup-zoom-panel {
+    width: calc(100vw - 48px);
+    height: calc(100vh - 48px);
+    display: flex; flex-direction: column;
+    background: var(--bg, #0b0b10);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  #mockup-zoom-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  #mockup-zoom-header button { background: none; border: none; color: var(--text); font-size: 18px; cursor: pointer; }
+  #mockup-zoom-frame { flex: 1; min-height: 0; border: none; background: #fff; }
   #plan-view-panel {
     width: 680px; max-width: calc(100vw - 48px);
     height: calc(100vh - 80px);
@@ -599,6 +654,9 @@
   }
   h1 {
     position: absolute; top: 16px; left: 24px;
+    /* Above #stage — a later, positioned sibling that otherwise covers this
+       header and swallowed every click on its badges (the APK download). */
+    z-index: 10;
     font-size: 14px; font-weight: 600; letter-spacing: 0.04em; color: var(--dim);
     margin: 0;
   }
@@ -615,13 +673,47 @@
     margin-left: 8px;
   }
   #claude-account-badge:empty { display: none; }
+  /* The model(s) running right now (/status.json's runningModels) — a live
+     indicator, not another pill: which agent is running already shows on
+     the glowing node. Empty — and hidden — between model calls. */
+  #running-model-badge {
+    font-size: 11px; font-weight: 600; letter-spacing: normal;
+    color: #86efac;
+    margin-left: 10px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  #running-model-badge::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%;
+    background: #86efac;
+    animation: model-live 1.6s ease-in-out infinite;
+  }
+  @keyframes model-live {
+    0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(134, 239, 172, 0.5); }
+    50% { opacity: 0.6; box-shadow: 0 0 0 4px rgba(134, 239, 172, 0); }
+  }
+  #running-model-badge:empty { display: none; }
+  /* Android debug APK (/status.json's androidApk) — building / ready (click
+     downloads it) / failed (click opens the build log). */
+  #apk-badge {
+    font-size: 11px; font-weight: 600; letter-spacing: normal; text-decoration: none;
+    color: #c4b5fd;
+    background: rgba(196, 181, 253, 0.12);
+    border: 1px solid rgba(196, 181, 253, 0.3);
+    border-radius: 10px;
+    padding: 2px 8px;
+    margin-left: 6px;
+  }
+  #apk-badge[href] { cursor: pointer; }
+  #apk-badge[href]:hover { border-color: #c4b5fd; }
+  #apk-badge.failed { color: #f87171; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.3); }
 
-  /* A small always-visible toggle, not a blocking overlay — the page and
-     everything on it is usable immediately; this just switches voice cues
-     on/off, same as any mute button. The very first click still doubles as
-     the browser's required user-gesture to unlock autoplay. */
-  #sound-toggle {
-    position: fixed; top: 16px; right: 24px; z-index: 50;
+  /* A normal row above LIVE STATUS, not fixed-to-viewport overlays — this
+     page (unlike the old Electron window these were ported from) already
+     has real content at that same top-right spot, so `position: fixed`
+     ones just sat on top of it. Right-aligned, wraps if the window is
+     narrow, and pushes LIVE STATUS down instead of covering it. */
+  #dashboard-toolbar { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; flex-shrink: 0; }
+  #dashboard-toolbar button {
     font-size: 13px; font-weight: 600;
     padding: 8px 14px;
     border-radius: 20px;
@@ -631,11 +723,134 @@
     cursor: pointer;
     display: flex; align-items: center; gap: 6px;
   }
-  #sound-toggle:hover { border-color: var(--orchestrator); }
+  #dashboard-toolbar button:hover { border-color: var(--orchestrator); }
+  #live-gates-overlay {
+    position: fixed; inset: 0; z-index: 100;
+    display: none;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.5);
+  }
+  #live-gates-overlay.active { display: flex; }
+  #live-gates-panel {
+    width: 480px; max-width: calc(100vw - 48px);
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 24px;
+  }
+  #live-gates-header { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+  #live-gates-header h2 { font-size: 16px; margin: 0; flex: 1; }
+  #live-gates-panel fieldset {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px 14px;
+    margin: 0 0 14px;
+  }
+  #live-gates-panel legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
+  .live-gates-radio-option {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px;
+    padding: 6px 2px;
+    cursor: pointer;
+  }
+  .live-gates-radio-option input[type="radio"] { accent-color: var(--orchestrator); width: 15px; height: 15px; flex-shrink: 0; }
+  #live-gates-error { font-size: 13px; color: #f87171; margin-bottom: 10px; }
+  #live-gates-error:empty { display: none; margin: 0; }
+  #live-gates-status { font-size: 13px; color: #4ade80; margin-bottom: 10px; }
+  #live-gates-status:empty { display: none; margin: 0; }
+  #live-gates-save-btn { border-color: var(--orchestrator); background: rgba(240, 180, 41, 0.12); color: var(--orchestrator); }
+  #live-gates-close-btn { padding: 6px 10px; }
+
+  /* "🧠 Edit Models" — same overlay shape as Edit Setup, just wider (a
+     model list has more rows than three radio fieldsets). */
+  #live-models-overlay {
+    position: fixed; inset: 0; z-index: 100;
+    display: none;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.5);
+  }
+  #live-models-overlay.active { display: flex; }
+  #live-models-loading { display: flex; justify-content: center; padding: 32px 0; }
+  #live-models-loading[hidden] { display: none; }
+  /* !important: this row's inline display:flex would otherwise beat [hidden]. */
+  #live-models-actions[hidden] { display: none !important; }
+  #live-models-panel {
+    width: 560px; max-width: calc(100vw - 48px);
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 24px;
+  }
+  #live-models-header { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+  #live-models-header h2 { font-size: 16px; margin: 0; flex: 1; }
+  #live-models-panel h3 { font-size: 13px; margin: 16px 0 8px; }
+  #live-models-panel h3:first-of-type { margin-top: 8px; }
+  #live-models-error { font-size: 13px; color: #f87171; margin-top: 10px; }
+  #live-models-error:empty { display: none; margin: 0; }
+  #live-models-status { font-size: 13px; color: #4ade80; margin-top: 10px; }
+  #live-models-status:empty { display: none; margin: 0; }
+  #live-models-save-btn { border-color: var(--orchestrator); background: rgba(240, 180, 41, 0.12); color: var(--orchestrator); }
+  .model-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .model-row-label { flex: 0 0 160px; font-size: 12px; color: var(--dim); }
+  .model-row select, .model-row input.text-input { flex: 1; min-width: 0; font-size: 13px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #1e1e28; color: var(--text); }
+  .model-row-warning { font-size: 11px; color: var(--orchestrator); margin-top: 2px; }
+  .model-row-unavailable { font-size: 11px; color: #f87171; margin-top: 2px; }
+
+  /* "☑️ All Tasks" — read-only view of .plan/000-backlog.md, since the
+     checkbox state there is task-builder.js's own source of truth for
+     what's done; editing it from two places risks them going out of sync. */
+  #view-tasks-overlay {
+    position: fixed; inset: 0; z-index: 100;
+    display: none;
+    align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.5);
+  }
+  #view-tasks-overlay.active { display: flex; }
+  #view-tasks-panel {
+    width: 560px; max-width: calc(100vw - 48px);
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 24px;
+  }
+  #view-tasks-header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  #view-tasks-header h2 { font-size: 16px; margin: 0; flex: 1; }
+  .view-task-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 4px; border-bottom: 1px solid var(--border); font-size: 13px; line-height: 1.5; }
+  .view-task-row:last-child { border-bottom: none; }
+  .view-task-check { flex-shrink: 0; }
+  .view-task-row.done .view-task-text { color: var(--dim); text-decoration: line-through; }
+  .view-task-reports { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 11px; }
+  .view-task-report-select {
+    font-size: 11px; font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    cursor: pointer;
+  }
+  .view-task-report-select:hover { border-color: var(--orchestrator); }
+  #report-viewer-inline { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .report-viewer-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-size: 13px; }
+  .report-viewer-header button { flex-shrink: 0; }
+  #report-viewer-content {
+    max-height: 320px; overflow: auto;
+    margin: 0; padding: 12px;
+    border: 1px solid var(--border); border-radius: 8px;
+    background: var(--panel);
+    font-size: 12px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word;
+  }
 </style>
 </head>
 <body>
-<h1>👑 AGENT DASHBOARD <span id="claude-account-badge" title="LLM provider and account this run is authenticated as"></span></h1>
+<h1>AGENT DASHBOARD <span id="claude-account-badge" title="LLM provider and account this run is authenticated as"></span><span id="running-model-badge" title="Model each agent is running on right now"></span><a id="apk-badge" hidden></a></h1>
 <div id="layout">
   <div id="stage">
     <div id="ring">
@@ -644,6 +859,12 @@
   </div>
 
   <div id="right-panel">
+    <div id="dashboard-toolbar">
+      <button id="view-tasks-btn">☑️ All Tasks</button>
+      <button id="live-models-btn">🧠 Edit Models</button>
+      <button id="live-gates-btn">⚙️ Edit Setup</button>
+      <button id="sound-toggle">🔇 Click to enable voice cues</button>
+    </div>
     <div id="status-card">
       <div class="label"><span id="dot"></span> &nbsp;<span id="status-label">Live status</span> <span id="status-progress" class="progress-badge"></span> <span id="status-task-name"></span></div>
       <div id="awaiting-input-banner">🟢 Waiting for you</div>
@@ -710,6 +931,7 @@
     <div class="right-tab-panel" id="panel-design">
       <div class="panel-header">
         <select id="mockup-select"></select>
+        <button id="mockup-expand" class="panel-refresh" title="Open full-size">⤢ Expand</button>
         <button id="mockup-refresh" class="panel-refresh" title="Reload the preview">↻ Refresh</button>
       </div>
       <iframe class="panel-frame" id="mockup-frame" title="Design mockup preview"></iframe>
@@ -744,6 +966,7 @@
     <div class="right-tab-panel" id="panel-chat">
       <div id="chat-empty">Nothing sent yet. Addressed at the next checkpoint, not instantly.</div>
       <div id="chat-log"></div>
+      <div id="chat-attachments"></div>
       <div id="chat-controls">
         <input type="text" id="chat-text" placeholder="Message the orchestrator…" autocomplete="off">
         <button id="chat-send">Send</button>
@@ -783,7 +1006,80 @@
   </div>
 </div>
 
-<button id="sound-toggle">🔊 Voice cues on</button>
+<div id="mockup-zoom-overlay">
+  <div id="mockup-zoom-panel">
+    <div id="mockup-zoom-header">
+      <span id="mockup-zoom-title"></span>
+      <button id="mockup-zoom-close-btn">✕</button>
+    </div>
+    <iframe id="mockup-zoom-frame" title="Design mockup preview (expanded)"></iframe>
+  </div>
+</div>
+
+<div id="live-models-overlay">
+  <div id="live-models-panel">
+    <div id="live-models-header">
+      <h2>AI models</h2>
+      <button id="live-models-close-btn">✕</button>
+    </div>
+    <div id="live-models-loading" hidden><img src="/assets/images/loader-dark.svg" width="120" height="120" alt="Loading"></div>
+    <div id="live-models-cursor-section">
+      <h3>Cursor models</h3>
+      <div id="live-models-cursor-status" class="config-note" style="font-size:12px;color:var(--dim);"></div>
+      <div id="live-models-cursor-rows"></div>
+    </div>
+    <div id="live-models-claude-section">
+      <h3>Claude models</h3>
+      <div style="font-size:12px;color:var(--dim);">No live listing exists for Claude Code — these are plain text, not validated.</div>
+      <div id="live-models-claude-rows"></div>
+    </div>
+    <div id="live-models-error"></div>
+    <div id="live-models-status"></div>
+    <div id="live-models-actions" style="display:flex;justify-content:flex-end;margin-top:12px;">
+      <button id="live-models-save-btn">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="view-tasks-overlay">
+  <div id="view-tasks-panel">
+    <div id="view-tasks-header">
+      <h2>All tasks</h2>
+      <button id="view-tasks-close-btn">✕</button>
+    </div>
+    <div id="view-tasks-body"></div>
+  </div>
+</div>
+
+<div id="live-gates-overlay">
+  <div id="live-gates-panel">
+    <div id="live-gates-header">
+      <h2>Live build settings</h2>
+      <button id="live-gates-close-btn">✕</button>
+    </div>
+    <p style="font-size:13px;color:var(--dim);line-height:1.6;margin:0 0 16px;">These take effect on the next gate the build hits — no restart needed.</p>
+    <fieldset>
+      <legend>After each task's plan is drafted</legend>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApprovePlans" value="false"> Stop and approve it before continuing (gated)</label>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApprovePlans" value="true"> Let it proceed automatically (ungated)</label>
+    </fieldset>
+    <fieldset>
+      <legend>Merging a finished task branch into the base branch</legend>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoMergeTasks" value="false"> Ask before merging</label>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoMergeTasks" value="true"> Merge automatically, no approval stop</label>
+    </fieldset>
+    <fieldset>
+      <legend>Git branching for tasks picked up from here on</legend>
+      <label class="live-gates-radio-option"><input type="radio" name="liveCreateBranchPerTask" value="false"> Everything on one branch</label>
+      <label class="live-gates-radio-option"><input type="radio" name="liveCreateBranchPerTask" value="true"> Each task gets its own branch</label>
+    </fieldset>
+    <div id="live-gates-error"></div>
+    <div id="live-gates-status"></div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button id="live-gates-save-btn">Save</button>
+    </div>
+  </div>
+</div>
 
 <script>
 // Primary ring: one portrait node per category, "backend" standing in for
@@ -998,6 +1294,12 @@ const AUDIO_MAP = {
   "agent-skip:backend": "agent-backend-skip.mp3",
   "agent-skip:qa": "agent-qa-skip.mp3",
   "agent-skip:security": "agent-security-skip.mp3",
+  // Fix-loop moments (task-builder.js's verification loop). No recorded
+  // voice line exists for these yet, so `say` is spoken with the browser's
+  // own speech synthesis; drop an mp3 with the `file` name into
+  // assets/audio/ and it's used instead automatically.
+  "verification-failed": { file: "verification-failed.mp3", say: "Verification found problems. Sending the task back to the agents for fixes." },
+  "environment-restart": { file: "environment-restart.mp3", say: "Environment problem. Restarting the services and checking again." },
 };
 
 function audioFileFor(event, category) {
@@ -1007,48 +1309,398 @@ function audioFileFor(event, category) {
   return AUDIO_MAP[event] || null;
 }
 
-// On by default — the app's own main.js sets Chromium's autoplay-policy to
-// no-user-gesture-required specifically so this works without a click
-// first; a plain web page couldn't default to true here (autoplay would
-// just silently fail until a real click happened), but this is loaded
-// inside our own Electron <webview>, not the open web. The button is still
-// there as an explicit off switch, and its label always matches this
-// variable exactly — there is exactly one place either changes (the click
-// handler below), so they can't drift out of sync.
-let soundEnabled = true;
+// The dashboard now runs in a plain browser tab (the Electron shell, which
+// set Chromium's autoplay-policy to no-user-gesture-required, is gone), and
+// browsers block audio until the page gets a real click/keypress. Confirmed
+// live: no cues at all — play() was rejected and the rejection swallowed,
+// while the button still read "Voice cues on", so clicking it turned sound
+// OFF. Now: sound is wanted by default, but counts as "locked" until the
+// first gesture ANYWHERE on the page unlocks it; the button says so, and
+// the most recent cue blocked while locked plays right after unlocking.
+let soundEnabled = true;   // the human's preference (the button's on/off)
+let audioUnlocked = false; // whether the browser lets us play yet
 const audioCache = {};
-// Track whichever cue is currently playing so a new one can cut it off first.
-// Without this, waking the machine after it slept lets the browser's throttled
-// polling catch up all at once — several missed events firing back-to-back —
-// and their cues would otherwise all play on top of each other.
-let currentAudio = null;
-function playCue(fileName) {
-  if (!soundEnabled || !fileName) return;
-  if (currentAudio && !currentAudio.paused) {
-    currentAudio.pause();
-    currentAudio.currentTime = 0;
-  }
-  if (!audioCache[fileName]) audioCache[fileName] = new Audio(`/assets/audio/${fileName}`);
-  const audio = audioCache[fileName];
-  audio.currentTime = 0;
-  currentAudio = audio;
-  audio.play().catch(() => { /* still locked or file missing — ignore, not critical */ });
-}
+// Cues play one after another, never cutting each other off: the fix loop
+// fires several real moments within milliseconds ("found problems" →
+// "frontend fixing" → "backend fixing"), and each deserves to be heard.
+// The backlog is capped instead (see enqueueCues) so waking the machine
+// after it slept doesn't replay a long throttled-polling catch-up.
+const cueQueue = [];
+let cuePlaying = false;
+let blockedCue = null; // { cue, at } — last cue the browser refused
 
 const soundToggleBtn = document.getElementById("sound-toggle");
-let audioUnlocked = false;
-soundToggleBtn.addEventListener("click", () => {
-  soundEnabled = !soundEnabled;
-  soundToggleBtn.textContent = soundEnabled ? "🔊 Voice cues on" : "🔇 Enable voice cues";
-  if (soundEnabled && !audioUnlocked) {
-    // Play a near-silent cue synchronously inside the click handler — this is
-    // what actually unlocks autoplay in most browsers, since the permission
-    // is tied to a real user-gesture call stack, not just a boolean flag.
-    // Only needs doing once per page load, not on every re-enable.
+function renderSoundButton() {
+  soundToggleBtn.textContent = !soundEnabled
+    ? "🔇 Voice cues off"
+    : audioUnlocked ? "🔊 Voice cues on" : "🔇 Click to enable voice cues";
+  soundToggleBtn.classList.toggle("needs-gesture", soundEnabled && !audioUnlocked);
+}
+
+// A cue is an mp3 file name, or { file, say } — `say` is spoken with the
+// browser's speech synthesis when the file doesn't exist (yet).
+function enqueueCues(cues) {
+  if (!soundEnabled) return;
+  const real = cues.filter(Boolean);
+  if (!real.length) return;
+  cueQueue.push(...real);
+  // Long backlog = catch-up after sleep/throttling — keep the newest few.
+  if (cueQueue.length > 4) cueQueue.splice(0, cueQueue.length - 3);
+  if (!cuePlaying) playNextCue();
+}
+
+function playNextCue() {
+  const cue = cueQueue.shift();
+  if (!cue || !soundEnabled) { cuePlaying = false; return; }
+  cuePlaying = true;
+  // A missing file fires BOTH audio.onerror and play()'s rejection — both
+  // paths below must be safe to hit twice without skipping a queued cue.
+  let finished = false;
+  const next = () => { if (finished) return; finished = true; setTimeout(playNextCue, 250); }; // a breath between lines
+  const file = typeof cue === "string" ? cue : cue.file;
+  const say = typeof cue === "string" ? null : cue.say;
+
+  let spoke = false;
+  const speak = () => {
+    if (spoke) return;
+    spoke = true;
+    if (!say || !("speechSynthesis" in window)) return next();
+    const u = new SpeechSynthesisUtterance(say);
+    u.lang = "en-US";
+    u.onend = next;
+    u.onerror = next;
+    speechSynthesis.speak(u);
+  };
+  if (!file) return speak();
+
+  if (!audioCache[file]) audioCache[file] = new Audio(`/assets/audio/${file}`);
+  const audio = audioCache[file];
+  audio.currentTime = 0;
+  audio.onended = next;
+  // Missing/undecodable file: fall back to the spoken line (or skip).
+  audio.onerror = speak;
+  audio.play().then(() => {
+    if (!audioUnlocked) { audioUnlocked = true; renderSoundButton(); } // the browser already allowed it
+  }).catch((err) => {
+    if (err && err.name === "NotAllowedError") {
+      audioUnlocked = false;
+      blockedCue = { cue, at: Date.now() };
+      cueQueue.length = 0;
+      cuePlaying = false;
+      renderSoundButton();
+      return;
+    }
+    // Missing file (NotSupportedError) or any other failure: spoken
+    // fallback if there is one, otherwise move on.
+    speak();
+  });
+}
+
+// Must run synchronously inside a real user-gesture handler — that call
+// stack is what the browser's permission is tied to (for speech, too).
+function unlockAudio() {
+  if (audioUnlocked) return;
+  try { if ("speechSynthesis" in window) speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch {}
+  const unlock = new Audio(`/assets/audio/${AUDIO_MAP["orchestrator-start"]}`);
+  unlock.volume = 0;
+  unlock.play().then(() => {
     audioUnlocked = true;
-    const unlock = new Audio(`/assets/audio/${AUDIO_MAP["orchestrator-start"]}`);
-    unlock.volume = 0;
-    unlock.play().catch(() => {});
+    renderSoundButton();
+    // Replay what was missed while locked — only if it's recent enough to
+    // still mean something (an "attention needed" from a minute ago does).
+    if (blockedCue && Date.now() - blockedCue.at < 5 * 60 * 1000) enqueueCues([blockedCue.cue]);
+    blockedCue = null;
+  }).catch(() => {});
+}
+// Any first click/keypress on the page unlocks sound — answering a prompt,
+// switching a tab, typing a note — not only this one button.
+for (const type of ["pointerdown", "keydown"]) {
+  document.addEventListener(type, () => { if (soundEnabled) unlockAudio(); }, { capture: true });
+}
+
+soundToggleBtn.addEventListener("click", () => {
+  // While locked, the click IS the unlock (handled by the document listener
+  // above) — never let it flip the preference off instead.
+  if (soundEnabled && !audioUnlocked) { renderSoundButton(); return; }
+  soundEnabled = !soundEnabled;
+  if (soundEnabled) unlockAudio();
+  renderSoundButton();
+});
+renderSoundButton();
+
+// Ported from Electron's "⚙️ Edit Setup" panel — reads/writes the same
+// three orchestrator.config.json fields via /live-gates.json and /live-gates
+// (see startDashboardServer() in task-builder.js) instead of IPC.
+const liveGatesOverlay = document.getElementById("live-gates-overlay");
+const liveGatesError = document.getElementById("live-gates-error");
+const liveGatesStatus = document.getElementById("live-gates-status");
+
+async function openLiveGates() {
+  liveGatesError.textContent = "";
+  liveGatesStatus.textContent = "";
+  liveGatesOverlay.classList.add("active");
+  try {
+    const res = await fetch("/live-gates.json", { cache: "no-store" });
+    const gates = await res.json();
+    for (const [name, value] of Object.entries(gates)) {
+      const radio = document.querySelector(`input[name="live${name[0].toUpperCase()}${name.slice(1)}"][value="${value}"]`);
+      if (radio) radio.checked = true;
+    }
+  } catch (e) {
+    liveGatesError.textContent = `Couldn't load current settings: ${e.message}`;
+  }
+}
+
+document.getElementById("live-gates-btn").addEventListener("click", openLiveGates);
+document.getElementById("live-gates-close-btn").addEventListener("click", () => liveGatesOverlay.classList.remove("active"));
+liveGatesOverlay.addEventListener("click", (e) => {
+  if (e.target === liveGatesOverlay) liveGatesOverlay.classList.remove("active");
+});
+
+document.getElementById("live-gates-save-btn").addEventListener("click", async (e) => {
+  liveGatesError.textContent = "";
+  liveGatesStatus.textContent = "";
+  e.target.disabled = true;
+  try {
+    const gates = {
+      autoApprovePlans: document.querySelector('input[name="liveAutoApprovePlans"]:checked')?.value === "true",
+      autoMergeTasks: document.querySelector('input[name="liveAutoMergeTasks"]:checked')?.value === "true",
+      createBranchPerTask: document.querySelector('input[name="liveCreateBranchPerTask"]:checked')?.value === "true",
+    };
+    const res = await fetch("/live-gates", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(gates) });
+    const result = await res.json();
+    if (result.error) liveGatesError.textContent = result.error;
+    else liveGatesStatus.textContent = "Saved — takes effect on the next gate the build hits.";
+  } catch (err) {
+    liveGatesError.textContent = `Couldn't save: ${err.message}`;
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
+// Ported from Electron's "🧠 Edit Models" panel — same
+// project model-config.json file task-builder.js's own modelFor() reads,
+// via /model-config.json + /model-config instead of IPC, plus a live Cursor
+// model list from /cursor-models.json (Cursor CLI's own "agent models").
+const OPERATIONS = [
+  ["planning", "Planning"],
+  ["planning-revise", "Planning (revisions)"],
+  ["designer", "Designer Agent"],
+  ["frontend", "Frontend Agent"],
+  ["qa", "QA Agent"],
+  ["security", "Security Agent"],
+  ["orchestrator-chat", "Orchestrator chat"],
+  ["finding-router", "Finding router (who fixes what)"],
+];
+let modelsConfigState = null;
+let cursorModelsList = null;
+
+function renderCursorModelRow(key, opLabel) {
+  const row = document.createElement("div");
+  row.className = "model-row";
+  const currentValue = modelsConfigState.cursor?.[key] || "";
+
+  if (!cursorModelsList) {
+    row.innerHTML = `<span class="model-row-label">${opLabel}</span><input type="text" class="text-input" value="${currentValue}">`;
+    row.querySelector("input").addEventListener("input", (e) => { modelsConfigState.cursor[key] = e.target.value; });
+    return row;
+  }
+
+  const isKnown = cursorModelsList.some((m) => m.id === currentValue);
+  let optionsHtml = "";
+  if (!isKnown && currentValue) optionsHtml += `<option value="${currentValue}" data-invalid="true" selected>⚠ ${currentValue} — no longer available, pick a replacement</option>`;
+  optionsHtml += cursorModelsList.map((m) => `<option value="${m.id}"${m.id === currentValue ? " selected" : ""}>${m.label} (${m.id})</option>`).join("");
+
+  row.innerHTML = `<span class="model-row-label">${opLabel}</span><select>${optionsHtml}</select>`;
+  const selectEl = row.querySelector("select");
+  selectEl.dataset.invalid = String(!isKnown);
+  const warningEl = document.createElement("div");
+  const applyRowState = () => {
+    const invalid = selectEl.selectedOptions[0]?.dataset.invalid === "true";
+    selectEl.dataset.invalid = String(invalid);
+    warningEl.className = invalid ? "model-row-unavailable" : "model-row-warning";
+    warningEl.textContent = invalid ? "This model is no longer available — choose a replacement above." : "";
+  };
+  applyRowState();
+  selectEl.addEventListener("change", () => {
+    modelsConfigState.cursor[key] = selectEl.value;
+    const staleOption = selectEl.querySelector('option[data-invalid="true"]');
+    if (staleOption && selectEl.value !== staleOption.value) staleOption.remove();
+    applyRowState();
+  });
+  const wrap = document.createElement("div");
+  wrap.appendChild(row);
+  wrap.appendChild(warningEl);
+  return wrap;
+}
+
+function renderClaudeModelRow(key, opLabel) {
+  const row = document.createElement("div");
+  row.className = "model-row";
+  const currentValue = modelsConfigState.claude?.[key] || "";
+  row.innerHTML = `<span class="model-row-label">${opLabel}</span><input type="text" class="text-input" value="${currentValue}">`;
+  row.querySelector("input").addEventListener("input", (e) => { modelsConfigState.claude[key] = e.target.value; });
+  return row;
+}
+
+const liveModelsOverlay = document.getElementById("live-models-overlay");
+const liveModelsErrorEl = document.getElementById("live-models-error");
+const liveModelsStatusEl = document.getElementById("live-models-status");
+
+document.getElementById("live-models-btn").addEventListener("click", async () => {
+  liveModelsErrorEl.textContent = "";
+  liveModelsStatusEl.textContent = "";
+  liveModelsOverlay.classList.add("active");
+  const cursorSectionEl = document.getElementById("live-models-cursor-section");
+  const claudeSectionEl = document.getElementById("live-models-claude-section");
+  const cursorRowsEl = document.getElementById("live-models-cursor-rows");
+  const claudeRowsEl = document.getElementById("live-models-claude-rows");
+  const cursorStatusEl = document.getElementById("live-models-cursor-status");
+  const loadingEl = document.getElementById("live-models-loading");
+  const actionsEl = document.getElementById("live-models-actions");
+  cursorRowsEl.innerHTML = "";
+  claudeRowsEl.innerHTML = "";
+  // /cursor-models.json shells out to the Cursor CLI and can take seconds —
+  // show only the loader until everything's in, instead of section headers
+  // and a Save button over an empty list.
+  cursorSectionEl.hidden = true;
+  claudeSectionEl.hidden = true;
+  actionsEl.hidden = true;
+  loadingEl.hidden = false;
+  try {
+    const [config, cursorResult, status] = await Promise.all([
+      fetch("/model-config.json", { cache: "no-store" }).then((r) => r.json()),
+      fetch("/cursor-models.json", { cache: "no-store" }).then((r) => r.json()),
+      fetch("/status.json", { cache: "no-store" }).then((r) => r.json()),
+    ]);
+    modelsConfigState = config || { claude: {}, cursor: {} };
+    modelsConfigState.claude = modelsConfigState.claude || {};
+    modelsConfigState.cursor = modelsConfigState.cursor || {};
+
+    // This run is already committed to one provider (checkLlmAccount(),
+    // reflected in the same status.json the header's account badge already
+    // reads) — showing the other provider's section here has never been
+    // actionable, only confusing (see the setup wizard's own models step,
+    // which already hides the irrelevant one the same way). Unknown
+    // provider (e.g. mid-startup, before checkLlmAccount() has run) falls
+    // back to showing both rather than guessing wrong and hiding one that's
+    // actually in use.
+    const showCursor = status?.llmProvider !== "claude"
+    const showClaude = status?.llmProvider !== "cursor"
+    cursorSectionEl.hidden = !showCursor
+    claudeSectionEl.hidden = !showClaude
+
+    cursorModelsList = showCursor && cursorResult?.models?.length ? cursorResult.models : null
+    cursorStatusEl.textContent = showCursor && !cursorModelsList ? "Cursor CLI not detected — showing these as plain text instead, no live check." : ""
+    for (const [key, label] of OPERATIONS) {
+      if (showCursor) cursorRowsEl.appendChild(renderCursorModelRow(key, label));
+      if (showClaude) claudeRowsEl.appendChild(renderClaudeModelRow(key, label));
+    }
+    actionsEl.hidden = false;
+  } catch (e) {
+    liveModelsErrorEl.textContent = `Couldn't load models: ${e.message}`;
+  } finally {
+    loadingEl.hidden = true;
+  }
+});
+document.getElementById("live-models-close-btn").addEventListener("click", () => liveModelsOverlay.classList.remove("active"));
+liveModelsOverlay.addEventListener("click", (e) => {
+  if (e.target === liveModelsOverlay) liveModelsOverlay.classList.remove("active");
+});
+document.getElementById("live-models-save-btn").addEventListener("click", async (e) => {
+  liveModelsErrorEl.textContent = "";
+  liveModelsStatusEl.textContent = "";
+  e.target.disabled = true;
+  try {
+    const res = await fetch("/model-config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(modelsConfigState) });
+    const result = await res.json();
+    if (result.error) liveModelsErrorEl.textContent = result.error;
+    else liveModelsStatusEl.textContent = "✓ Saved — takes effect on the next agent this build launches.";
+  } catch (err) {
+    liveModelsErrorEl.textContent = `Couldn't save: ${err.message}`;
+  } finally {
+    e.target.disabled = false;
+  }
+});
+
+// Ported from Electron's "☑️ All Tasks" panel — the backlog checklist,
+// each task's title matched to its own report files by slug (mirrors
+// task-builder.js's own slugify(title) exactly).
+function slugifyTaskTitle(value) {
+  return String(value).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "task";
+}
+function reportsForTaskSlug(reportPaths, slug) {
+  return reportPaths.filter((p) => p.split("/").pop().includes(slug));
+}
+function agentKeyFromReportPath(reportPath, slug) {
+  const fileName = reportPath.split("/").pop().replace(/\.md$/, "");
+  const afterSlug = fileName.split(slug).pop().replace(/^-+/, "");
+  return afterSlug || fileName;
+}
+function dateFromReportPath(reportPath) {
+  const m = reportPath.split("/").pop().match(/^(\d{4}-\d{2}-\d{2})-/);
+  return m ? m[1] : "";
+}
+async function openReportViewer(relPath, label) {
+  document.getElementById("report-viewer-inline")?.remove();
+  const box = document.createElement("div");
+  box.id = "report-viewer-inline";
+  box.innerHTML = `<div class="report-viewer-header"><strong>${label}</strong><button type="button" id="report-viewer-close">✕</button></div><pre id="report-viewer-content">Loading…</pre>`;
+  document.getElementById("view-tasks-panel").appendChild(box);
+  box.querySelector("#report-viewer-close").addEventListener("click", () => box.remove());
+  try {
+    const res = await fetch(`/${relPath.split("/").map(encodeURIComponent).join("/")}`, { cache: "no-store" });
+    box.querySelector("#report-viewer-content").textContent = res.ok ? await res.text() : `Couldn't load this report (server returned ${res.status}).`;
+  } catch (e) {
+    box.querySelector("#report-viewer-content").textContent = `Couldn't load this report: ${e.message}`;
+  }
+}
+
+const viewTasksOverlay = document.getElementById("view-tasks-overlay");
+const viewTasksBodyEl = document.getElementById("view-tasks-body");
+document.getElementById("view-tasks-btn").addEventListener("click", async () => {
+  viewTasksOverlay.classList.add("active");
+  viewTasksBodyEl.innerHTML = `<div style="font-size:13px;color:var(--dim);">Loading…</div>`;
+  try {
+    const { items, reportPaths } = await fetch("/tasks-overview.json", { cache: "no-store" }).then((r) => r.json());
+    if (!items.length) {
+      viewTasksBodyEl.innerHTML = `<div style="font-size:13px;color:var(--dim);">No tasks found in the backlog.</div>`;
+      return;
+    }
+    viewTasksBodyEl.innerHTML = items.map((item) => {
+      const slug = slugifyTaskTitle(item.title);
+      const matches = reportsForTaskSlug(reportPaths, slug);
+      const sortedMatches = [...matches].sort().reverse();
+      const reportsHtml = matches.length
+        ? `<div class="view-task-reports">📄 <select class="view-task-report-select">` +
+          `<option value="" selected disabled>${matches.length} report${matches.length === 1 ? "" : "s"} — pick one…</option>` +
+          sortedMatches.map((p) => {
+            const agentKey = agentKeyFromReportPath(p, slug);
+            const date = dateFromReportPath(p);
+            return `<option value="${p}">${agentKey}${date ? ` (${date})` : ""}</option>`;
+          }).join("") +
+          `</select></div>`
+        : "";
+      return `<div class="view-task-row${item.done ? " done" : ""}"><span class="view-task-check">${item.done ? "✅" : "⬜"}</span><span class="view-task-text">${item.title}${reportsHtml}</span></div>`;
+    }).join("");
+    viewTasksBodyEl.querySelectorAll(".view-task-report-select").forEach((select) => {
+      select.addEventListener("change", () => {
+        const chosen = select.selectedOptions[0];
+        openReportViewer(chosen.value, `${chosen.textContent} report`);
+      });
+    });
+  } catch (e) {
+    viewTasksBodyEl.innerHTML = `<div style="font-size:13px;color:#f87171;">Couldn't load the task list: ${e.message}</div>`;
+  }
+});
+document.getElementById("view-tasks-close-btn").addEventListener("click", () => {
+  viewTasksOverlay.classList.remove("active");
+  document.getElementById("report-viewer-inline")?.remove();
+});
+viewTasksOverlay.addEventListener("click", (e) => {
+  if (e.target === viewTasksOverlay) {
+    viewTasksOverlay.classList.remove("active");
+    document.getElementById("report-viewer-inline")?.remove();
   }
 });
 
@@ -1164,9 +1816,25 @@ function makeChatLogEntry(e) {
   timeEl.className = "chat-log-time";
   timeEl.textContent = `${e.from === "human" ? "You" : "Orchestrator"} · ${new Date(e.ts).toLocaleString()}`;
   const textEl = document.createElement("div");
-  textEl.textContent = e.text;
+  // The "[attached image: <path>]" markers are for the orchestrator; here
+  // the images themselves are shown instead.
+  textEl.textContent = e.attachments?.length
+    ? e.text.replace(/\s*\[attached image: [^\]]+\]/g, "").replace(/^\(see the attached image\)$/, "")
+    : e.text;
   entry.appendChild(timeEl);
   entry.appendChild(textEl);
+  if (e.attachments?.length) {
+    const images = document.createElement("div");
+    images.className = "chat-log-images";
+    for (const path of e.attachments) {
+      const img = document.createElement("img");
+      img.src = `/${path}`;
+      img.alt = "Attached image";
+      img.addEventListener("click", () => window.open(`/${path}`, "_blank"));
+      images.appendChild(img);
+    }
+    entry.appendChild(images);
+  }
   if (e.from === "human") {
     const running = e.status === "pending" && inFlightNoteTs.has(e.ts);
     const statusRow = document.createElement("div");
@@ -1201,11 +1869,55 @@ function makeChatLogEntry(e) {
           sendRespond(`__ADDRESS_SINGLE_NOTE__:${line}`, runBtn);
         });
         statusRow.appendChild(runBtn);
+        statusRow.appendChild(makeNoteDeleteButton(e));
       }
     }
     entry.appendChild(statusRow);
   }
   return entry;
+}
+
+// Withdraws a pending note (POST /note/delete) — unlike "Run now", always
+// enabled: removing a note needs nothing from the orchestrator. Two clicks
+// (the first arms it for a few seconds) so a stray click can't lose a note.
+// The armed state lives outside the button: the log re-renders every 5s
+// (setInterval(loadChatLog)), which would otherwise disarm it mid-confirm.
+const armedDeleteTs = new Map();
+function makeNoteDeleteButton(e) {
+  const btn = document.createElement("button");
+  btn.className = "chat-note-delete-btn";
+  const armed = armedDeleteTs.has(e.ts);
+  btn.textContent = armed ? "Click again to delete" : "✕ Delete";
+  if (armed) btn.classList.add("armed");
+  btn.addEventListener("click", async () => {
+    if (!armedDeleteTs.has(e.ts)) {
+      armedDeleteTs.set(e.ts, setTimeout(() => {
+        armedDeleteTs.delete(e.ts);
+        renderChatLog(lastChatLogData);
+      }, 4000));
+      renderChatLog(lastChatLogData);
+      return;
+    }
+    clearTimeout(armedDeleteTs.get(e.ts));
+    armedDeleteTs.delete(e.ts);
+    btn.disabled = true;
+    btn.textContent = "Deleting…";
+    try {
+      const res = await fetch("/note/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ts: e.ts }),
+      });
+      if (res.ok) return loadChatLog();
+      const data = await res.json().catch(() => ({}));
+      btn.textContent = data.error || `Server returned ${res.status}`;
+    } catch (err) {
+      btn.textContent = `Dashboard connection error: ${err.message}`;
+    }
+    // Leave the error readable for a moment before the log redraws.
+    setTimeout(loadChatLog, 3000);
+  });
+  return btn;
 }
 
 // Addressed entries (both sides of a resolved note) stay recorded forever —
@@ -1338,22 +2050,102 @@ async function loadChatLog() {
   }
 }
 
+// Images pasted or dropped into the chat, not sent yet: { file, url }.
+const chatImages = [];
+const CHAT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const CHAT_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+
+function renderChatImages() {
+  const box = document.getElementById("chat-attachments");
+  box.innerHTML = "";
+  chatImages.forEach((item, i) => {
+    const thumb = document.createElement("div");
+    thumb.className = "chat-attachment-thumb";
+    const img = document.createElement("img");
+    img.src = item.url;
+    img.alt = "Image to send";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "✕";
+    remove.title = "Remove";
+    remove.addEventListener("click", () => {
+      URL.revokeObjectURL(item.url);
+      chatImages.splice(i, 1);
+      renderChatImages();
+    });
+    thumb.append(img, remove);
+    box.appendChild(thumb);
+  });
+}
+
+function addChatImages(files) {
+  const statusEl = document.getElementById("chat-status");
+  for (const file of files) {
+    if (!CHAT_IMAGE_TYPES.includes(file.type)) { statusEl.textContent = "Only PNG, JPG, GIF or WebP images."; continue; }
+    if (file.size > CHAT_IMAGE_MAX_BYTES) { statusEl.textContent = "Image is larger than 10 MB."; continue; }
+    chatImages.push({ file, url: URL.createObjectURL(file) });
+  }
+  renderChatImages();
+}
+
+document.getElementById("chat-text").addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.items || [])]
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (files.length) {
+    e.preventDefault();
+    addChatImages(files);
+  }
+});
+
+const chatPanel = document.getElementById("panel-chat");
+chatPanel.addEventListener("dragover", (e) => {
+  if (![...(e.dataTransfer?.types || [])].includes("Files")) return;
+  e.preventDefault();
+  chatPanel.classList.add("drag-over");
+});
+chatPanel.addEventListener("dragleave", (e) => {
+  if (!chatPanel.contains(e.relatedTarget)) chatPanel.classList.remove("drag-over");
+});
+chatPanel.addEventListener("drop", (e) => {
+  chatPanel.classList.remove("drag-over");
+  const files = [...(e.dataTransfer?.files || [])].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return;
+  e.preventDefault();
+  addChatImages(files);
+});
+
 async function sendChat() {
   const input = document.getElementById("chat-text");
   const btn = document.getElementById("chat-send");
   const statusEl = document.getElementById("chat-status");
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && !chatImages.length) return;
   btn.disabled = true;
   statusEl.textContent = "Sending…";
   try {
+    // Images first — the note then carries the paths the server saved them at.
+    const attachments = [];
+    for (const { file } of chatImages) {
+      const up = await fetch("/note-attachment", { method: "POST", headers: { "Content-Type": file.type }, body: file });
+      const data = await up.json().catch(() => ({}));
+      if (!up.ok || !data.path) {
+        statusEl.textContent = data.error || `Image upload failed (server returned ${up.status}).`;
+        return;
+      }
+      attachments.push(data.path);
+    }
     const res = await fetch("/note", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, attachments }),
     });
     if (res.ok) {
       input.value = "";
+      chatImages.forEach((item) => URL.revokeObjectURL(item.url));
+      chatImages.length = 0;
+      renderChatImages();
       statusEl.textContent = "✓ Queued — the orchestrator will see it at the next checkpoint.";
       await loadChatLog();
       setTimeout(() => { statusEl.textContent = ""; }, 4000);
@@ -1731,10 +2523,13 @@ async function loadPlanList() {
 async function loadPlanContent(filePath) {
   if (!filePath) return;
   try {
-    // docs/PRD.md and docs/.../*.md go through /docs/**; .plan/*.md files
-    // live outside docs/ and go through the separate /plan/** route.
+    // docs/PRD.md and docs/.../*.md go through /docs/**; .plan/*.md and
+    // .doc/*.md live outside docs/ and go through their own /plan/**/
+    // /doc/** routes instead.
     const url = filePath.startsWith(".plan/")
       ? `/plan/${encodeURIComponent(filePath.slice(".plan/".length))}`
+      : filePath.startsWith(".doc/")
+      ? `/doc/${encodeURIComponent(filePath.slice(".doc/".length))}`
       : `/${filePath.split("/").map(encodeURIComponent).join("/")}`;
     const res = await fetch(url, { cache: "no-store" });
     document.getElementById("plan-content").textContent = res.ok ? await res.text() : `Could not load this file (server returned ${res.status}).`;
@@ -1806,12 +2601,46 @@ document.getElementById("mockup-refresh").addEventListener("click", () => {
   frame.src = frame.src;
 });
 
+// The docked panel is a small fraction of the right column — nowhere near
+// enough to actually judge a real page's layout before approving it. This
+// just reopens the same mockup at (almost) full viewport size.
+const mockupZoomOverlay = document.getElementById("mockup-zoom-overlay");
+document.getElementById("mockup-expand").addEventListener("click", () => {
+  const select = document.getElementById("mockup-select");
+  document.getElementById("mockup-zoom-title").textContent = select.options[select.selectedIndex]?.textContent || "";
+  document.getElementById("mockup-zoom-frame").src = document.getElementById("mockup-frame").src;
+  mockupZoomOverlay.classList.add("active");
+});
+document.getElementById("mockup-zoom-close-btn").addEventListener("click", () => mockupZoomOverlay.classList.remove("active"));
+mockupZoomOverlay.addEventListener("click", (e) => {
+  if (e.target === mockupZoomOverlay) mockupZoomOverlay.classList.remove("active");
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && mockupZoomOverlay.classList.contains("active")) mockupZoomOverlay.classList.remove("active");
+});
+
+// Re-checked on every poll() tick (see its call site below), not just once
+// at page load — the mockups this lists don't exist yet at load time, since
+// the Designer Agent only creates them once its own run reaches that point.
+// Confirmed live: called only once at load, the tab stayed hidden forever
+// even once the mockups existed and the orchestrator was already sitting on
+// a design-review prompt asking the human to look at them — nothing ever
+// re-checked, so only a manual page reload (not the running dashboard
+// itself) could ever reveal them. knownMockupFiles skips re-rendering the
+// dropdown/iframe on every one-second tick when nothing's actually changed,
+// so this doesn't reset whichever mockup the human currently has open —
+// only a genuinely new/changed file list (first appearance, or a revision
+// round adding more) touches the DOM.
+let knownMockupFiles = null
 async function initDesignMockups() {
   try {
     const res = await fetch("/design-mockups.json", { cache: "no-store" });
     const data = await res.json();
     const files = Array.isArray(data.files) ? data.files : [];
     if (!files.length) return;
+    const changed = !knownMockupFiles || knownMockupFiles.length !== files.length || knownMockupFiles.some((f, i) => f !== files[i]);
+    if (!changed) return;
+    knownMockupFiles = files;
     const select = document.getElementById("mockup-select");
     select.innerHTML = files
       .map((f) => `<option value="${f}">${f.replace(/\.html$/, "")}</option>`)
@@ -1819,9 +2648,8 @@ async function initDesignMockups() {
     document.getElementById("mockup-frame").src = `/docs/design/mockups/${files[0]}`;
     document.getElementById("tab-design").style.display = "";
   } catch {
-    // Dashboard server not reachable yet — leave the Design tab hidden;
-    // nothing to retry here, poll()'s own cadence isn't relevant to a
-    // one-time file listing like this.
+    // Dashboard server not reachable yet — leave the Design tab hidden for
+    // now; the next poll() tick retries.
   }
 }
 
@@ -2025,7 +2853,11 @@ function setActiveCategory(category, keys) {
   // confirmed live: seeing only QA's face while a "+1" badge to its name
   // was the only sign Security was also running wasn't obvious enough.
   // Three or more active still falls back to the "+N" count, same as before.
-  const activeKeysArr = [...activeKeys];
+  // The main agent leads, then the sub-agent ("backend + maze-service") —
+  // the hub key is added to the set last above, so move it to the front.
+  const activeKeysArr = activeKeys.has("backend")
+    ? ["backend", ...[...activeKeys].filter((key) => key !== "backend")]
+    : [...activeKeys];
   const repKey = activeKeysArr.length ? activeKeysArr[0] : category;
   const info = BY_KEY[repKey] || { icon: "🤖", img: null, name: category || "idle" };
   const iconImg = document.getElementById("active-icon-img");
@@ -2049,9 +2881,11 @@ function setActiveCategory(category, keys) {
 
 let lastSeq = 0;
 let lastFrontendUrl = null;
+let lastFrontendGeneration = null;
 
 async function poll() {
   const dot = document.getElementById("dot");
+  initDesignMockups(); // fire and forget — cheap no-op once the file list stops changing
   try {
     const res = await fetch("/status.json", { cache: "no-store" });
     const data = await res.json();
@@ -2064,6 +2898,31 @@ async function poll() {
     document.getElementById("claude-account-badge").textContent = providerLabel && account
       ? `${providerLabel} · ${account}`
       : account;
+    const apk = data.androidApk;
+    const apkBadge = document.getElementById("apk-badge");
+    apkBadge.hidden = !apk;
+    if (apk) {
+      apkBadge.classList.toggle("failed", apk.state === "failed");
+      if (apk.state === "ready") {
+        apkBadge.textContent = "📱 APK ready — download";
+        apkBadge.href = "/android-apk";
+        apkBadge.title = `Saved at ${apk.path} (built ${new Date(apk.builtAt).toLocaleString()})`;
+      } else if (apk.state === "building") {
+        apkBadge.textContent = "📱 Building APK…";
+        apkBadge.removeAttribute("href");
+        apkBadge.title = "Web build → cap sync → Gradle";
+      } else {
+        apkBadge.textContent = "📱 APK build failed";
+        apkBadge.href = "/docs/android-build.log";
+        apkBadge.target = "_blank";
+        apkBadge.title = apk.error || "";
+      }
+    }
+
+    // Just the model name(s) — the glowing node already says which agent.
+    // In parallel, each distinct model once: "claude-sonnet-5 · claude-opus-5".
+    const models = [...new Set((data.runningModels || []).map((r) => r.model).filter(Boolean))];
+    document.getElementById("running-model-badge").textContent = models.join(" · ");
 
     // "Live App" tab stays disabled (and the iframe unset) until
     // task-builder.js's own frontendReady check has actually succeeded at
@@ -2075,14 +2934,18 @@ async function poll() {
     const liveAppTab = document.getElementById("tab-liveapp");
     const frontendUrl = data.frontendUrl || "http://localhost:5173";
     document.getElementById("liveapp-url-label").textContent = frontendUrl;
-    if (data.frontendReady && (liveAppTab.disabled || frontendUrl !== lastFrontendUrl)) {
+    const frontendGeneration = data.frontendGeneration ?? null;
+    if (data.frontendReady && (liveAppTab.disabled || frontendUrl !== lastFrontendUrl || frontendGeneration !== lastFrontendGeneration)) {
       // Also re-points the iframe if the URL itself changed since the last
       // poll (not just on the disabled->enabled transition) — the frontend
       // dev server can land on a different port than last time (e.g. it
-      // restarted and its previous port was taken by then).
+      // restarted and its previous port was taken by then). A generation
+      // change alone (same port) means the server was restarted on a new
+      // dependency set — the old page's module graph is stale and must go.
       liveAppTab.disabled = false;
       liveAppTab.title = "";
       lastFrontendUrl = frontendUrl;
+      lastFrontendGeneration = frontendGeneration;
       document.getElementById("app-frame").src = frontendUrl;
     } else if (!data.frontendReady && !liveAppTab.disabled) {
       liveAppTab.disabled = true;
@@ -2145,9 +3008,21 @@ async function poll() {
       // short of killing the whole process from a terminal.
       document.getElementById("respond-cancel-login").style.display = data.awaitingInput.cancellable ? "" : "none";
       document.getElementById("view-plan-btn").style.display = isPlanReviewPrompt(data.awaitingInput.prompt) ? "" : "none";
-      if (respondPrompt.dataset.prompt !== data.awaitingInput.prompt) {
-        respondPrompt.dataset.prompt = data.awaitingInput.prompt;
-        respondPrompt.textContent = data.awaitingInput.prompt;
+      // Keyed by the prompt's id when present, not just its text — queued
+      // prompts from parallel agents can be worded identically, and a
+      // text-only key would leave the previous prompt's buttons disabled.
+      const promptKey = `${data.awaitingInput.id ?? ""}|${data.awaitingInput.prompt}|${data.awaitingInput.queued ?? 0}`;
+      if (respondPrompt.dataset.prompt !== promptKey) {
+        respondPrompt.dataset.prompt = promptKey;
+        // Parallel agents can block at the same time — their prompts queue
+        // up in task-builder.js and are shown one at a time; say so, so the
+        // human knows answering this one isn't the end of it.
+        respondPrompt.textContent = data.awaitingInput.queued
+          ? `${data.awaitingInput.prompt}\n\n(${data.awaitingInput.queued} more question${data.awaitingInput.queued > 1 ? "s" : ""} waiting after this one)`
+          : data.awaitingInput.prompt;
+      }
+      if (respondPrompt.dataset.renderedId !== `${data.awaitingInput.id ?? ""}|${data.awaitingInput.prompt}`) {
+        respondPrompt.dataset.renderedId = `${data.awaitingInput.id ?? ""}|${data.awaitingInput.prompt}`;
         renderRespondChoices(data.awaitingInput.choices, data.awaitingInput.prompt);
         // #respond-send/#respond-continue are the two buttons NOT rebuilt by
         // renderRespondChoices() above (unlike .respond-choice-btn, these are
@@ -2171,6 +3046,7 @@ async function poll() {
       document.getElementById("plan-view-overlay").classList.remove("active");
       if (respondPrompt.dataset.prompt) {
         respondPrompt.dataset.prompt = "";
+        respondPrompt.dataset.renderedId = "";
         document.getElementById("respond-text").value = "";
         renderRespondChoices(null);
       }
@@ -2185,13 +3061,29 @@ async function poll() {
     // we don't dump the whole history the moment sound is enabled. Any event
     // that arrives while still muted stays "unseen" and plays as soon as the
     // user clicks enable, instead of being silently lost.
-    const evt = data.lastEvent;
-    if (evt && evt.seq !== lastSeq) {
-      if (soundEnabled) {
-        lastSeq = evt.seq;
-        playCue(audioFileFor(evt.event, evt.category));
-      } else if (lastSeq === 0) {
-        lastSeq = evt.seq;
+    // `events` (every recent event) when the server sends it; a lone
+    // `lastEvent` from an older task-builder otherwise. Every event with a
+    // seq above the last one played gets its cue, in order — a single
+    // `lastEvent` slot lost all but the last of several events fired within
+    // one poll interval (the whole fix-loop sequence went silent).
+    const events = Array.isArray(data.events) && data.events.length
+      ? data.events
+      : (data.lastEvent ? [data.lastEvent] : []);
+    const newestSeq = events.reduce((m, e) => Math.max(m, e?.seq || 0), 0);
+    if (newestSeq && newestSeq < lastSeq) lastSeq = 0; // status file was reset — start over
+    if (newestSeq > lastSeq) {
+      if (lastSeq === 0) {
+        lastSeq = newestSeq; // first poll after page load: baseline, don't replay history
+      } else if (soundEnabled) {
+        const fresh = events.filter((e) => e && e.seq > lastSeq).sort((a, b) => a.seq - b.seq);
+        lastSeq = newestSeq;
+        if (audioUnlocked) {
+          enqueueCues(fresh.map((e) => audioFileFor(e.event, e.category)));
+        } else {
+          // Locked: remember only the newest cue, played once a click unlocks.
+          const cue = fresh.map((e) => audioFileFor(e.event, e.category)).filter(Boolean).pop();
+          if (cue) blockedCue = { cue, at: Date.now() };
+        }
       }
     }
 
@@ -2262,7 +3154,6 @@ initDashboard().finally(() => {
   // unaddressed without having to go look.
   setInterval(loadChatLog, 5000);
 });
-initDesignMockups();
 loadReportList();
 loadPlanList();
 </script>

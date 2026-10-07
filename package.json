@@ -1,0 +1,22 @@
+{
+  "name": "agent-hub-builder",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agent-hub-builder": "development/cli.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.4.2"
+  },
+  "files": [
+    "development",
+    "templates"
+  ],
+  "scripts": {
+    "dev": "node development/dev-server.js",
+    "reset": "node development/reset-test-run.js",
+    "kill-ports": "node development/kill-ports.js",
+    "test-package": "node development/test-package.js"
+  }
+}

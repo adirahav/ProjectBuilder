@@ -33,8 +33,11 @@ import { createInterface } from "readline"
 import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs"
 import { dirname, join } from "path"
 import { fileURLToPath } from "url"
+import { DESIGN_SOURCE_DIR, importDesignSource } from "./design-import.js"
 
-const __projectRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
+// Same project-root resolution as dev-server.js: AGENT_HUB_PROJECT_ROOT when
+// run from the installed package, otherwise this repo's own root.
+const __projectRoot = process.env.AGENT_HUB_PROJECT_ROOT || join(dirname(fileURLToPath(import.meta.url)), "..")
 process.chdir(__projectRoot)
 
 const rl = createInterface({ input: process.stdin, output: process.stdout })
@@ -73,7 +76,7 @@ async function askRequired(prompt) {
 // Same detection task-builder.js's own checkLlmAccount()/probeLoggedInProviders()
 // use at runtime (getLoggedInClaudeAccountEmail/getLoggedInCursorAccountEmail)
 // — duplicated here rather than imported since this script has to run
-// standalone, before development/ is necessarily even the final copy in
+// standalone, before the rest of the engine is necessarily even in
 // place. Kept in sync intentionally: same commands, same parsing.
 function cliOnPath(bin) {
   try {
@@ -196,10 +199,21 @@ async function main() {
 
   config.designSource = await askChoice(
     next("Design source of truth:"),
-    ["AI-Studio export", "Figma", "Designer agent", "No design source"]
+    ["Design files", "Figma", "Designer agent", "No design source"]
   )
-  if (config.designSource === "AI-Studio export") {
-    config.designSourceFolder = (await ask("  Folder name [raw_from_ai_studio/]: ")).trim() || "raw_from_ai_studio/"
+  if (config.designSource === "Design files") {
+    console.log(`  An export from any tool (AI Studio, v0, Lovable, a Figma export, HTML/images) — imported into ${DESIGN_SOURCE_DIR}/.`)
+    for (;;) {
+      const sourcePath = (await ask("  Path to the .zip file or folder: ")).trim().replace(/^["']|["']$/g, "")
+      if (!sourcePath) continue
+      try {
+        const files = importDesignSource(sourcePath)
+        console.log(`  Imported ${files} file(s) into ${DESIGN_SOURCE_DIR}/.`)
+        break
+      } catch (e) {
+        console.log(`  ${e.message} — try again.`)
+      }
+    }
   } else if (config.designSource === "Figma") {
     config.figmaFileKey = await askRequired("  Figma file key: ")
     console.log("  (The Figma API key itself is a secret — add it to .mcp.json's figma entry as an env var, never hardcoded here.)")
@@ -373,7 +387,7 @@ async function main() {
   writeFileSync(".setup-config.json", JSON.stringify(config, null, 2) + "\n", "utf-8")
   console.log(
     "\nWrote .setup-config.json.\n" +
-    "Now open development/NEW-PROJECT-SETUP-PROMPT.md with your coding agent — it reads this file " +
+    `Now open ${join(dirname(fileURLToPath(import.meta.url)), "NEW-PROJECT-SETUP-PROMPT.md")} with your coding agent — it reads this file ` +
     "instead of re-asking these questions, and only interviews you on the actual product " +
     "(what the app is, its users, its domain entities)."
   )

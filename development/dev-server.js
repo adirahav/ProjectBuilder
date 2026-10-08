@@ -86,6 +86,10 @@ const REQUIRED_GITIGNORE_PATTERNS = [
   ".env.*",
   "!.env.example",
   "!.env.*.example",
+  // The Android release signing key and its password.
+  "*.keystore",
+  "*.jks",
+  "keystore.properties",
   // task-builder.js's runtime state — keep in sync with its RUNTIME_GIT_PATHS.
   // Ignored from the very first commit, so the dashboard feed never gets
   // tracked and then blocks a later branch switch.

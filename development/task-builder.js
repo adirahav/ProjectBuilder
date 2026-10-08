@@ -77,6 +77,9 @@ const DEFAULT_MODEL_FOR = {
   frontend: "claude-opus-5",
   qa: "claude-sonnet-5",
   security: "claude-sonnet-5",
+  // The whole-codebase audit after each backlog round (runSecurityAudit()) —
+  // rare and wide, so the strongest model.
+  "security-audit": "claude-opus-5",
   "orchestrator-chat": "claude-sonnet-5",
   // Decides which agent owns each verification finding — a short
   // classification call, not real work; see routeFindings().
@@ -2415,9 +2418,11 @@ function startDashboardServer() {
     // up any change to that logic), this route's own code never needs to
     // change again just because the SHAPE of some file under docs/ changes —
     // the dashboard can just fetch whatever JSON it wants directly.
-    // The latest debug APK (see buildAndroidApk()), for the dashboard badge.
-    if (req.url === "/android-apk") {
-      const path = ANDROID_APK?.state === "ready" ? ANDROID_APK.path : null
+    // The latest APKs (see buildAndroidApk()), for the dashboard's APK menu:
+    // /android-apk?variant=debug|release.
+    if (req.url?.startsWith("/android-apk")) {
+      const variant = new URL(req.url, "http://localhost").searchParams.get("variant") === "release" ? "release" : "debug"
+      const path = ANDROID_APK?.state === "ready" ? ANDROID_APK.variants?.[variant] : null
       if (!path || !existsSync(path)) {
         res.writeHead(404, { "Content-Type": "text/plain" })
         res.end("No APK built yet")
@@ -3157,6 +3162,176 @@ function keepSystemAwake() {
 // Chat tab, all of them at once, or a request typed straight into the
 // answer box is handled like a note. Returns as soon as addressing
 // something adds a task to the backlog, so building resumes on its own.
+// ─── Whole-codebase security audit ───────────────────────────────────────────
+//
+// Each task's Security Agent reviews what THAT task changed. Confirmed live:
+// a later whole-codebase review still found serious problems no single task
+// owned — internal services listening on every interface with no auth (a
+// direct POST wrote arbitrary leaderboard scores), a level limit of 1000 in
+// one service and 256 in another, a DB password committed by an unrelated
+// commit, vulnerable dependencies. So whenever the backlog is done and the
+// code changed since the last audit, the whole codebase is audited: facts
+// first (automated checks below — no model judgment involved), then the
+// Security Agent reviewing everything, across services, with those facts in
+// hand. Findings become one backlog task, which runs through the normal
+// pipeline (plan, agents, QA, security) — then the audit runs again.
+
+const SECURITY_AUDIT_STATE = `${STATE_DIR}/security-audit.json`
+const repoHasCommits = () => GIT_ENABLED && git(["rev-parse", "--verify", "HEAD"]).status === 0
+const SECURITY_AUDIT_MAX_FIX_ROUNDS = 2
+
+function captureOutput(command, args, cwd) {
+  return new Promise((done) => {
+    let out = ""
+    const child = spawn(command, args, { cwd, shell: process.platform === "win32", windowsHide: true })
+    child.stdout.on("data", (d) => { out += d })
+    child.on("error", () => done(null))
+    child.on("close", () => done(out))
+  })
+}
+
+// Facts, checked by this script itself. Each: { check, ok: true|false|null, detail } (null = couldn't check).
+async function automatedSecurityChecks() {
+  const results = []
+  const add = (check, ok, detail) => results.push({ check, ok, detail })
+  const services = BACKEND_SERVICE_KEYS.filter((k) => existsSync(join("backend", k, "package.json")))
+  const gateway = services.find((k) => /gateway/i.test(k))
+  const lanIp = await lanIpAddress()
+
+  for (const key of services.filter((k) => k !== gateway)) {
+    const port = servicePort(key)
+    let status = null
+    try { status = (await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(3000) })).status } catch {}
+    add(`${key} rejects requests without the internal secret`,
+      status === null ? null : status === 401 || status === 403,
+      status === null ? `not running on port ${port} — couldn't check` : `GET / with no x-internal-secret → ${status}${status === 401 || status === 403 ? "" : " (expected 403: anyone who reaches this port skips the gateway's auth and rate limits)"}`)
+    if (lanIp) {
+      let reachable = false
+      try { await fetch(`http://${lanIp}:${port}/health`, { signal: AbortSignal.timeout(2000) }); reachable = true } catch {}
+      add(`${key} is not reachable from the network`, !reachable,
+        reachable ? `answers at ${lanIp}:${port} — it listens on every interface; it must bind HOST=127.0.0.1` : "listens on 127.0.0.1 only")
+    }
+  }
+
+  if (gateway) {
+    const port = servicePort(gateway)
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/`, {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example", "Access-Control-Request-Method": "POST" },
+        signal: AbortSignal.timeout(3000),
+      })
+      const allowed = res.headers.get("access-control-allow-origin")
+      add(`${gateway} CORS refuses unknown origins`, allowed !== "https://evil.example" && allowed !== "*",
+        `an unknown origin gets Access-Control-Allow-Origin: ${allowed || "(none)"}`)
+    } catch {
+      add(`${gateway} CORS refuses unknown origins`, null, `not running on port ${port} — couldn't check`)
+    }
+  }
+
+  for (const dir of ["frontend", ...services.map((k) => `backend/${k}`)].filter((d) => existsSync(join(d, "package.json")))) {
+    const out = await captureOutput("npm", ["audit", "--omit=dev", "--json"], dir)
+    let counts = null
+    try { counts = JSON.parse(out).metadata?.vulnerabilities } catch {}
+    if (!counts) { add(`${dir}: no high/critical dependency vulnerabilities`, null, "npm audit gave no result (offline?)"); continue }
+    const bad = (counts.high || 0) + (counts.critical || 0)
+    add(`${dir}: no high/critical dependency vulnerabilities`, bad === 0,
+      bad ? `npm audit: ${counts.critical || 0} critical, ${counts.high || 0} high — run "npm --prefix ${dir} audit" for details` : "npm audit: none")
+  }
+
+  if (repoHasCommits()) {
+    const everCommitted = [...new Set(git(["log", "--all", "--format=", "--name-only"], { maxBuffer: 64 * 1024 * 1024 }).stdout.split("\n").map((l) => l.trim()).filter(isSecretFilePath))]
+    add("no secrets file was ever committed", everCommitted.length === 0,
+      everCommitted.length ? `in git history: ${everCommitted.join(", ")} — every secret in them must be changed` : "none in history")
+    const log = git(["log", "--all", "-p", "--extended-regexp", "--format=@@commit %h", "-G", "mongodb(\\+srv)?://[^:/@ ]+:[^@ ]+@|PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-ant-|gh[pousr]_"], { maxBuffer: 256 * 1024 * 1024 }).stdout || ""
+    const commits = new Set()
+    let current = null
+    for (const line of log.split("\n")) {
+      if (line.startsWith("@@commit ")) current = line.slice(9).trim()
+      else if (line.startsWith("+") && !line.startsWith("+++") && containsCredential(line)) commits.add(current)
+    }
+    add("no credential in any committed file", commits.size === 0,
+      commits.size ? `credentials added in commit(s) ${[...commits].join(", ")} — they stay in history: change them` : "none in history")
+  }
+  return results
+}
+
+// Runs the audit when it's due. Returns true if it added a fix task to the backlog.
+async function runSecurityAuditIfNeeded() {
+  if (!existsSync("agents/security/CLAUDE.md")) return false
+  const doneCount = (readFileSync(BACKLOG_FILE, "utf-8").match(/^\s*-\s*\[[xX]\]/gm) || []).length
+  const codeVersion = repoHasCommits() ? git(["rev-parse", "HEAD"]).stdout.trim() : `backlog-done:${doneCount}`
+  let state = {}
+  try { state = JSON.parse(readFileSync(SECURITY_AUDIT_STATE, "utf-8")) } catch {}
+  if (state.auditedVersion === codeVersion) return false // nothing changed since the last audit
+
+  emitEvent("agent-start", "security", "Security audit of the whole codebase")
+  log("Backlog done — auditing the whole codebase for security problems (automated checks, then the Security Agent)...")
+  const checks = await automatedSecurityChecks()
+  const failedChecks = checks.filter((c) => c.ok === false)
+  const table = [
+    "| Check | Result | Detail |",
+    "|---|---|---|",
+    ...checks.map((c) => `| ${c.check} | ${c.ok === true ? "PASS" : c.ok === false ? "**FAIL**" : "couldn't check"} | ${c.detail} |`),
+  ].join("\n")
+
+  const date = new Date().toISOString().replace(/[:.]/g, "-")
+  const reportPath = `${REPORTS_DIR}/security-audit-${date}.md`
+  let agentBlocked = false
+  try {
+    await runAgent({
+      systemPrompt: "agents/security/CLAUDE.md",
+      agentKey: "security",
+      operation: "security-audit",
+      label: "Security audit",
+      outputFile: reportPath,
+      doneMarker: "STATUS: DONE",
+      input: [
+        `You are the Security Agent, running a FULL-CODEBASE SECURITY AUDIT — not a single task's review.`,
+        `Every task already had its own security review of what it changed. This audit exists for what slips through those: problems no single task owned. Confirmed live in an earlier project: internal services listening on every interface with no auth, a limit of 1000 in one service and 256 in another, a DB password committed by an unrelated commit, vulnerable dependencies.`,
+        `Scope: the whole repository — every backend service, the gateway, the frontend, native/Android config, dependencies, git history. Apply every check in your instructions (Steps 2, 3 and 3b) to all of it, and look ACROSS services in particular: the same limit enforced identically everywhere, every service-to-service path authenticated, nothing that ranks/rewards/charges trusting a client-reported value, no endpoint reachable around the gateway.`,
+        ``,
+        `Automated checks the orchestrator already ran — facts, not opinions. Every FAIL is a finding you must include:`,
+        table,
+        ``,
+        `Report only — don't change any code or write test files. For each finding: severity (critical/high/medium/low), file:line evidence, why it's exploitable, and the concrete fix. Mark anything that's a product decision rather than a bug as NEEDS HUMAN DECISION, with the options.`,
+        `End with \`FINDINGS: <n>\` and then \`STATUS: DONE\` if n is 0, otherwise \`STATUS: BLOCKED\`.`,
+      ].join("\n"),
+    })
+  } catch (e) {
+    if (!(e instanceof AgentBlockedError)) throw e
+    agentBlocked = true
+  }
+  // The facts go into the report too, ahead of the agent's own findings.
+  if (existsSync(reportPath)) writeFileSync(reportPath, `# Security audit — ${new Date().toLocaleString()}\n\n## Automated checks\n\n${table}\n\n## Security Agent review\n\n${readFileSync(reportPath, "utf-8")}`)
+
+  const findings = Number((existsSync(reportPath) ? readFileSync(reportPath, "utf-8") : "").match(/^\s*FINDINGS\s*:\s*(\d+)/im)?.[1] ?? 0)
+  const clean = !agentBlocked && failedChecks.length === 0
+  mkdirSync(STATE_DIR, { recursive: true })
+  const fixRounds = clean ? 0 : (state.fixRounds || 0)
+  const ts = new Date().toISOString()
+
+  if (clean) {
+    writeFileSync(SECURITY_AUDIT_STATE, JSON.stringify({ auditedVersion: codeVersion, fixRounds: 0 }, null, 2))
+    appendChatLog({ ts, from: "orchestrator", text: `🛡 Security audit of the whole codebase passed. Report: ${resolve(reportPath)}`, status: "addressed" })
+    return false
+  }
+  const summary = `${findings || failedChecks.length} finding(s)${failedChecks.length ? `, ${failedChecks.length} from the automated checks` : ""}`
+  if (fixRounds >= SECURITY_AUDIT_MAX_FIX_ROUNDS) {
+    // Two fix tasks didn't clear it — don't loop; the human decides.
+    writeFileSync(SECURITY_AUDIT_STATE, JSON.stringify({ auditedVersion: codeVersion, fixRounds }, null, 2))
+    appendChatLog({ ts, from: "orchestrator", text: `⚠ The security audit still finds ${summary} after ${fixRounds} fix rounds — not adding another fix task automatically. Report: ${resolve(reportPath)}\nSend a note to fix specific items, or decide the ones marked NEEDS HUMAN DECISION.`, status: "addressed" })
+    return false
+  }
+  const scope = [...(existsSync(join("frontend", "package.json")) ? ["frontend"] : []), ...BACKEND_SERVICE_KEYS, "qa", "security"]
+  const text = readFileSync(BACKLOG_FILE, "utf-8")
+  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] Security audit fixes ${date.slice(0, 10)} — fix every finding in ${reportPath} | scope: ${scope.join(",")}\n`)
+  writeFileSync(SECURITY_AUDIT_STATE, JSON.stringify({ auditedVersion: codeVersion, fixRounds: fixRounds + 1 }, null, 2))
+  appendChatLog({ ts, from: "orchestrator", text: `🛡 Security audit of the whole codebase: ${summary}. Added a backlog task to fix them — it runs now, through the normal plan → agents → QA → security cycle, and the audit runs again afterwards. Report: ${resolve(reportPath)}`, status: "addressed" })
+  log(`Security audit: ${summary} — added a fix task to the backlog.`)
+  return true
+}
+
 // ─── Android APK ─────────────────────────────────────────────────────────────
 //
 // A project that targets Android (its frontend depends on @capacitor/android)
@@ -3322,6 +3497,77 @@ function runApkBuildStep(command, args, cwd, env) {
   })
 }
 
+// The project's own release signing key, created once by the first release
+// build: frontend/android/release.keystore + keystore.properties (both
+// gitignored — see REQUIRED_GITIGNORE_PATTERNS / isSecretFilePath), with a
+// random password nobody has to type. Every later release is signed with
+// the same key, which Android requires for an update to install over the
+// previous version. Returns { keystore, password, created }.
+const RELEASE_KEY_ALIAS = "release"
+function ensureReleaseKeystore(javaHome) {
+  const dir = join("frontend", "android")
+  const keystore = resolve(dir, "release.keystore")
+  const propsPath = join(dir, "keystore.properties")
+  if (existsSync(keystore) && existsSync(propsPath)) {
+    const storePassword = readFileSync(propsPath, "utf-8").match(/^storePassword=(.+)$/m)?.[1]?.trim()
+    if (storePassword) return { keystore, password: storePassword, created: false }
+  }
+  const password = randomBytes(18).toString("base64url")
+  const keytool = javaHome ? join(javaHome, "bin", process.platform === "win32" ? "keytool.exe" : "keytool") : "keytool"
+  rmSync(keystore, { force: true })
+  const r = spawnSync(keytool, [
+    "-genkeypair", "-noprompt", "-keystore", keystore, "-alias", RELEASE_KEY_ALIAS,
+    "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+    "-dname", `CN=${projectDbName()}`,
+    "-storepass:env", "APK_KEYSTORE_PASS", "-keypass:env", "APK_KEYSTORE_PASS",
+  ], { env: { ...process.env, APK_KEYSTORE_PASS: password }, windowsHide: true, encoding: "utf-8" })
+  if (r.status !== 0) throw new Error(`keytool failed: ${(r.stderr || r.stdout || "").trim()}`)
+  writeFileSync(propsPath, `storeFile=release.keystore\nkeyAlias=${RELEASE_KEY_ALIAS}\nstorePassword=${password}\nkeyPassword=${password}\n`)
+  return { keystore, password, created: true }
+}
+
+// The newest installed build-tools version (holds zipalign and apksigner).
+function latestBuildToolsDir(sdk) {
+  const root = join(sdk, "build-tools")
+  let versions = []
+  try { versions = readdirSync(root).filter((v) => /^\d+(\.\d+)*$/.test(v)) } catch {}
+  versions.sort((a, b) => {
+    const pa = a.split(".").map(Number), pb = b.split(".").map(Number)
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0)
+    return 0
+  })
+  return versions.length ? join(root, versions[0]) : null
+}
+
+// Checks, from this computer, what the phone will hit: every backend
+// origin baked into the APK must answer, and must allow the app's own
+// origin (http://localhost — see allowLanHttpInApkBuild) through CORS. A
+// CORS preflight is what the WebView sends first. Confirmed live: an APK
+// reported "ready" whose every API call the gateway rejected — its CORS
+// allowed only the dev server's http://localhost:5173. Returns problems.
+async function checkApkBackendAccess(lanEnv) {
+  const origins = [...new Set(Object.values(lanEnv).map((v) => { try { return new URL(v).origin } catch { return null } }).filter(Boolean))]
+  const problems = []
+  for (const origin of origins) {
+    let res
+    try {
+      res = await fetch(`${origin}/api/`, {
+        method: "OPTIONS",
+        headers: { Origin: "http://localhost", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" },
+        signal: AbortSignal.timeout(4000),
+      })
+    } catch {
+      problems.push(`the backend at ${origin} isn't reachable from this computer's network address — is the gateway running, and listening on the network (not only 127.0.0.1)?`)
+      continue
+    }
+    const allowed = res.headers.get("access-control-allow-origin")
+    if (allowed !== "http://localhost" && allowed !== "*") {
+      problems.push(`the backend at ${origin} blocks the app through CORS — it allows ${allowed ? `"${allowed}"` : "no cross-origin requests"}, but the app's origin is "http://localhost". Add http://localhost, https://localhost and capacitor://localhost to the gateway's allowed CORS origins.`)
+    }
+  }
+  return problems
+}
+
 async function buildAndroidApk() {
   if (!androidTargeted()) return
   const { sdk, javaHome, missing } = androidToolchain()
@@ -3345,13 +3591,15 @@ async function buildAndroidApk() {
   // The web build inside the APK calls the backend at this computer's LAN
   // address; without one (no network), it keeps its localhost defaults.
   const lanIp = await lanIpAddress()
-  const webEnv = lanIp ? { ...env, ...lanEnvForApk(lanIp) } : env
+  const lanEnv = lanIp ? lanEnvForApk(lanIp) : {}
+  const webEnv = { ...env, ...lanEnv }
   if (!lanIp) warn("No local-network address found — the APK will call localhost, so the backend won't be reachable from a phone.")
   const steps = [
     { command: "npm", args: ["run", "build"], cwd: "frontend", env: webEnv },
     ...(existsSync(join("frontend", "android")) ? [] : [{ command: "npx", args: ["cap", "add", "android"], cwd: "frontend" }]),
     { command: "npx", args: ["cap", "sync", "android"], cwd: "frontend", after: lanIp ? allowLanHttpInApkBuild : null },
-    { command: gradlew, args: ["assembleDebug"], cwd: join("frontend", "android") },
+    // Both variants in one Gradle run — the release comes out unsigned and is signed below.
+    { command: gradlew, args: ["assembleDebug", "assembleRelease"], cwd: join("frontend", "android") },
   ]
   for (const { command, args, cwd, env: stepEnv = env, after } of steps) {
     let ok = await runApkBuildStep(command, args, cwd, stepEnv)
@@ -3371,27 +3619,85 @@ async function buildAndroidApk() {
     }
   }
 
-  const apkDir = join("frontend", "android", "app", "build", "outputs", "apk", "debug")
-  const built = existsSync(apkDir) ? readdirSync(apkDir).find((f) => f.endsWith(".apk")) : null
-  if (!built) {
-    ANDROID_APK = { state: "failed", error: `Gradle finished but no APK was found in ${apkDir}` }
-    warn(`Gradle finished but no APK was found in ${apkDir}.`)
+  const outputs = join("frontend", "android", "app", "build", "outputs", "apk")
+  const findApk = (variant) => {
+    const dir = join(outputs, variant)
+    const name = existsSync(dir) ? readdirSync(dir).find((f) => f.endsWith(".apk")) : null
+    return name ? join(dir, name) : null
+  }
+  const builtDebug = findApk("debug")
+  if (!builtDebug) {
+    ANDROID_APK = { state: "failed", error: `Gradle finished but no debug APK was found in ${join(outputs, "debug")}` }
+    warn(`Gradle finished but no debug APK was found in ${join(outputs, "debug")}.`)
     return
   }
   mkdirSync(APK_OUTPUT_DIR, { recursive: true })
-  const target = resolve(APK_OUTPUT_DIR, `${basename(process.cwd())}-debug.apk`)
-  copyFileSync(join(apkDir, built), target)
-  ANDROID_APK = { state: "ready", path: target, builtAt: new Date().toISOString(), lanIp }
-  log(`Android APK ready: ${target}`)
+  const name = basename(process.cwd())
+  const debugPath = resolve(APK_OUTPUT_DIR, `${name}-debug.apk`)
+  copyFileSync(builtDebug, debugPath)
+
+  // Release: Gradle's unsigned APK → zipalign → apksigner with the project's
+  // own key. Signed outside Gradle, so the project's build.gradle stays as the
+  // agents wrote it. A failure here still leaves the debug APK usable.
+  const releasePath = resolve(APK_OUTPUT_DIR, `${name}-release.apk`)
+  let releaseError = null
+  let keystoreCreated = false
+  let keystorePath = null
+  try {
+    const unsigned = findApk("release")
+    if (!unsigned) throw new Error(`no release APK in ${join(outputs, "release")}`)
+    const tools = latestBuildToolsDir(sdk)
+    if (!tools) throw new Error("no Android SDK build-tools installed (they provide zipalign/apksigner)")
+    const key = ensureReleaseKeystore(javaHome)
+    keystoreCreated = key.created
+    keystorePath = key.keystore
+    const win = process.platform === "win32"
+    const q = (p) => (win ? `"${p}"` : p) // the step runs through a shell on Windows
+    const aligned = resolve(outputs, "release", "app-release-aligned.apk")
+    const signEnv = { ...env, APK_KEYSTORE_PASS: key.password } // password via env, never on the logged command line
+    const zipalign = join(tools, win ? "zipalign.exe" : "zipalign")
+    const apksigner = join(tools, win ? "apksigner.bat" : "apksigner")
+    if (!(await runApkBuildStep(q(zipalign), ["-f", "-p", "4", q(resolve(unsigned)), q(aligned)], ".", signEnv))) throw new Error("zipalign failed")
+    rmSync(releasePath, { force: true })
+    if (!(await runApkBuildStep(q(apksigner), ["sign", "--ks", q(key.keystore), "--ks-key-alias", RELEASE_KEY_ALIAS,
+      "--ks-pass", "env:APK_KEYSTORE_PASS", "--key-pass", "env:APK_KEYSTORE_PASS", "--out", q(releasePath), q(aligned)], ".", signEnv))) {
+      throw new Error("apksigner failed")
+    }
+  } catch (e) {
+    releaseError = `${e.message} — see ${ANDROID_BUILD_LOG}`
+    warn(`Release APK not produced: ${releaseError}.`)
+  }
+
+  const backendProblems = lanIp ? await checkApkBackendAccess(lanEnv) : []
+  ANDROID_APK = {
+    state: "ready",
+    builtAt: new Date().toISOString(),
+    lanIp,
+    variants: { debug: debugPath, release: releaseError ? null : releasePath },
+    releaseError,
+    backendProblems,
+  }
+  log(`Android APKs ready: ${debugPath}${releaseError ? "" : ` and ${releasePath}`}`)
   appendChatLog({
     ts: new Date().toISOString(),
     from: "orchestrator",
     text: [
-      `📱 Android APK ready: ${target}`,
-      `Copy it to an Android phone and open it to install (allow "install unknown apps" when asked), or download it from the APK badge at the top of the dashboard. It's a debug build — fine for testing, not for Google Play.`,
+      `📱 Android APKs ready (download them from the APK menu at the top of the dashboard):`,
+      `• Debug: ${debugPath} — for testing; you can inspect it from Chrome (chrome://inspect).`,
+      releaseError
+        ? `• Release: not built — ${releaseError}`
+        : `• Release: ${releasePath} — signed with this project's own key; optimized, not debuggable.`,
+      `Install: copy the APK to an Android phone and open it (allow "install unknown apps" when asked). Installing release over debug (or the reverse) needs the other one uninstalled first — they're signed with different keys.`,
+      ...(keystoreCreated
+        ? [`🔑 A release signing key was created: ${keystorePath} (its password is in keystore.properties next to it). Both are gitignored — back them up somewhere safe. Every future update of this app must be signed with this same key; if it's lost, phones can't update the app, and Google Play would refuse it.`]
+        : []),
       lanIp
-        ? `The app talks to the backend running on this computer, at ${lanIp}: keep this computer on and the backend running, and keep the phone on the same Wi-Fi. If Windows Firewall asks about Node.js, allow it on private networks. If this computer's address changes (another network), the APK is rebuilt on the next change — or restart the run.`
+        ? `The app talks to the backend running on this computer, at ${lanIp}: keep this computer on and the backend running, and keep the phone on the same Wi-Fi. If Windows Firewall asks about Node.js, allow it on private networks. If this computer's address changes (another network), the APKs are rebuilt on the next change — or restart the run.`
         : `No local-network address was found, so the app calls localhost — the backend won't be reachable from a phone. Connect this computer to Wi-Fi and restart the run.`,
+      ...(backendProblems.length
+        ? [`⚠ But the app won't be able to use the backend: ${backendProblems.join(" Also, ")}`]
+        : lanIp ? [`✓ Checked: the backend answers at that address and allows the app's origin.`] : []),
+      `Both builds still point at this computer's backend over plain HTTP — fine for testing on your own phones, not a store-ready release (that needs the backend deployed, over HTTPS).`,
     ].join("\n"),
     status: "addressed",
   })
@@ -3400,6 +3706,9 @@ async function buildAndroidApk() {
 async function standByUntilNewTask() {
   const context = "No tasks are left in the backlog — this is the only work being handled right now. If this is a wholly new capability, adding it to the backlog means it will be built automatically right after this."
   let announced = null
+  // The whole codebase is audited first; findings come back as a backlog
+  // task, which the main loop then builds like any other.
+  if (await runSecurityAuditIfNeeded()) return
   // The app as built so far — rebuilt below after every handled request,
   // since that may have changed the code.
   await buildAndroidApk()
@@ -3496,6 +3805,10 @@ async function main() {
     ".env.*",
     "!.env.example",
     "!.env.*.example",
+    // The Android release signing key and its password (ensureReleaseKeystore()).
+    "*.keystore",
+    "*.jks",
+    "keystore.properties",
   ]
   function ensureGitignoreCoversSetupFiles() {
     const existing = existsSync(".gitignore") ? readFileSync(".gitignore", "utf-8") : ""
@@ -4714,7 +5027,7 @@ function extractSessionLimitReset(text) {
   return m ? m[1] : null
 }
 
-async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, attempt = 0 }) {
+async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation = agentKey, attempt = 0 }) {
   const kind = lastSpawnError?.kind || "FAILED"
   const raw = (lastSpawnError?.raw || "").trim()
   // Captured right away — lastSpawnError is a single global, and a parallel
@@ -4727,7 +5040,7 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     warn(`${label}: ${BLOCK_REASONS[kind]} Infrastructure hiccup, not a code problem — retrying automatically in ${Math.round(waitMs / 1000)}s, ${how} (attempt ${attempt + 1}/${MAX_AUTO_RETRIES}).`)
     writeAgentStatus(agentKey, `↻ ${label}: connection problem — retrying automatically (${attempt + 1}/${MAX_AUTO_RETRIES})`)
     await new Promise((r) => setTimeout(r, waitMs))
-    return runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, retry: { attempt: attempt + 1, sessionId, kind } })
+    return runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation, retry: { attempt: attempt + 1, sessionId, kind } })
   }
   const resetsAt = kind === "SESSION_LIMIT" ? extractSessionLimitReset(raw) : null
   const reason = (BLOCK_REASONS[kind] || BLOCK_REASONS.FAILED) + (resetsAt ? ` Resets ${resetsAt}.` : "")
@@ -4802,7 +5115,7 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
 
   // A human-triggered retry starts a fresh auto-retry budget, and still
   // resumes the interrupted session when there is one.
-  return runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, retry: sessionId ? { attempt: 0, sessionId, kind } : null })
+  return runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation, retry: sessionId ? { attempt: 0, sessionId, kind } : null })
 }
 
 function llmBin() {
@@ -5083,7 +5396,10 @@ class AgentBlockedError extends Error {}
 // it read, what it already wrote, which tests it ran) and is just told to
 // carry on. A fresh rerun was what "retry exactly where it stopped" used to
 // mean — it re-read everything from scratch and redid finished work.
-async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, retry = null }) {
+// `operation` picks the model (Edit Models) when it differs from the agent
+// itself — e.g. the full security audit runs as the Security agent on the
+// "security-audit" model. Defaults to the agent's own key.
+async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation = agentKey, retry = null }) {
   const doneRegex = /^\s*STATUS\s*:\s*DONE/im
   const blockedRegex = /^\s*STATUS\s*:\s*BLOCKED/im
   if (existsSync(outputFile)) {
@@ -5096,7 +5412,7 @@ async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, ag
 
   const resumeSessionId = retry?.sessionId && ACTIVE_PROVIDER !== "cursor" ? retry.sessionId : null
   const { args, stdinText } = buildLlmInvocation({
-    operation: agentKey,
+    operation,
     systemPromptPath: systemPrompt,
     input: resumeSessionId
       ? [
@@ -5122,7 +5438,7 @@ async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, ag
     if (resumeSessionId && lastSpawnError && !lastSpawnError.sessionId && /no conversation found|session.*not found/i.test(lastSpawnError.raw || "")) {
       lastSpawnError = { ...lastSpawnError, kind: "TRANSIENT" }
     }
-    return blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, attempt: retry?.attempt ?? 0 })
+    return blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation, attempt: retry?.attempt ?? 0 })
   }
 
   const stdout = recordCost(agentKey ?? "agent", label, rawStdout)
@@ -5720,6 +6036,7 @@ function untrackRuntimeFiles() {
 function isSecretFilePath(path) {
   const name = path.split("/").pop()
   return name === ".setup-secrets.json" || name === ".env" || (name.startsWith(".env.") && !name.endsWith(".example"))
+    || name === "keystore.properties" || name.endsWith(".keystore") || name.endsWith(".jks") // Android signing key
 }
 
 // Credentials that must never land in a commit, whatever file they're in.

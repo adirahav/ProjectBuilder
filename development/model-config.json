@@ -6,6 +6,7 @@
     "frontend": "claude-opus-5",
     "qa": "claude-sonnet-5",
     "security": "claude-sonnet-5",
+    "security-audit": "claude-opus-5",
     "orchestrator-chat": "claude-sonnet-5",
     "finding-router": "claude-haiku-4-5-20251001"
   },
@@ -16,6 +17,7 @@
     "frontend": "gemini-3.1-pro",
     "qa": "gemini-3-flash",
     "security": "gemini-3.1-pro",
+    "security-audit": "gemini-3.1-pro",
     "orchestrator-chat": "gemini-3-flash",
     "finding-router": "gemini-3-flash"
   }

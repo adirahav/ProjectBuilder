@@ -2185,6 +2185,7 @@ function startDashboardServer() {
         llmAccount: ACTIVE_ACCOUNT_EMAIL,
         runningModels: [...RUNNING_LLM_CALLS.values()],
         androidApk: ANDROID_APK,
+        iosApp: IOS_APP,
         // Lets the dashboard's "Live App" tab stay disabled until there's an
         // actual real check behind it, instead of always being clickable
         // and pointing at localhost:5173 whether or not anything of this
@@ -2433,6 +2434,19 @@ function startDashboardServer() {
         "Content-Disposition": `attachment; filename="${basename(path)}"`,
         "Cache-Control": "no-store",
       })
+      res.end(readFileSync(path))
+      return
+    }
+
+    // The latest iOS Simulator build (see buildIosApp()), for the dashboard's iOS menu.
+    if (req.url === "/ios-simulator") {
+      const path = IOS_APP?.state === "ready" ? IOS_APP.simulatorZip : null
+      if (!path || !existsSync(path)) {
+        res.writeHead(404, { "Content-Type": "text/plain" })
+        res.end("No iOS build yet")
+        return
+      }
+      res.writeHead(200, { "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="${basename(path)}"`, "Cache-Control": "no-store" })
       res.end(readFileSync(path))
       return
     }
@@ -3486,13 +3500,13 @@ function allowLanHttpInApkBuild() {
 
 // One build step, async (Gradle can take minutes — a sync call would freeze
 // the dashboard server), output appended to the build log.
-function runApkBuildStep(command, args, cwd, env) {
+function runApkBuildStep(command, args, cwd, env, logPath = ANDROID_BUILD_LOG) {
   return new Promise((done) => {
-    appendFileSync(ANDROID_BUILD_LOG, `\n$ ${command} ${args.join(" ")}   (in ${cwd})\n`)
-    const fd = openSync(ANDROID_BUILD_LOG, "a")
+    appendFileSync(logPath, `\n$ ${command} ${args.join(" ")}   (in ${cwd})\n`)
+    const fd = openSync(logPath, "a")
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", fd, fd], windowsHide: true, shell: process.platform === "win32" })
     const finish = (ok) => { try { closeSync(fd) } catch {} done(ok) }
-    child.on("error", (e) => { appendFileSync(ANDROID_BUILD_LOG, `${e.message}\n`); finish(false) })
+    child.on("error", (e) => { appendFileSync(logPath, `${e.message}\n`); finish(false) })
     child.on("close", (code) => finish(code === 0))
   })
 }
@@ -3545,7 +3559,8 @@ function latestBuildToolsDir(sdk) {
 // CORS preflight is what the WebView sends first. Confirmed live: an APK
 // reported "ready" whose every API call the gateway rejected — its CORS
 // allowed only the dev server's http://localhost:5173. Returns problems.
-async function checkApkBackendAccess(lanEnv) {
+// `appOrigin`: http://localhost for the Android build, capacitor://localhost for iOS.
+async function checkApkBackendAccess(lanEnv, appOrigin = "http://localhost") {
   const origins = [...new Set(Object.values(lanEnv).map((v) => { try { return new URL(v).origin } catch { return null } }).filter(Boolean))]
   const problems = []
   for (const origin of origins) {
@@ -3553,7 +3568,7 @@ async function checkApkBackendAccess(lanEnv) {
     try {
       res = await fetch(`${origin}/api/`, {
         method: "OPTIONS",
-        headers: { Origin: "http://localhost", "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" },
+        headers: { Origin: appOrigin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" },
         signal: AbortSignal.timeout(4000),
       })
     } catch {
@@ -3561,8 +3576,8 @@ async function checkApkBackendAccess(lanEnv) {
       continue
     }
     const allowed = res.headers.get("access-control-allow-origin")
-    if (allowed !== "http://localhost" && allowed !== "*") {
-      problems.push(`the backend at ${origin} blocks the app through CORS — it allows ${allowed ? `"${allowed}"` : "no cross-origin requests"}, but the app's origin is "http://localhost". Add http://localhost, https://localhost and capacitor://localhost to the gateway's allowed CORS origins.`)
+    if (allowed !== appOrigin && allowed !== "*") {
+      problems.push(`the backend at ${origin} blocks the app through CORS — it allows ${allowed ? `"${allowed}"` : "no cross-origin requests"}, but the app's origin is "${appOrigin}". Add http://localhost, https://localhost and capacitor://localhost to the gateway's allowed CORS origins.`)
     }
   }
   return problems
@@ -3703,6 +3718,157 @@ async function buildAndroidApk() {
   })
 }
 
+// ─── iOS ─────────────────────────────────────────────────────────────────────
+//
+// The iOS counterpart of buildAndroidApk(), within Apple's limits: Xcode runs
+// only on macOS, and nothing installs on a real iPhone without an Apple
+// Developer account. So, on a Mac: a Simulator build every time (no account,
+// no signing — a zipped App.app), plus a TestFlight upload when the account
+// is configured in orchestrator.config.json:
+//   "ios": { "teamId": "...", "ascKeyId": "...", "ascIssuerId": "...", "ascKeyPath": "/path/AuthKey_XXXX.p8" }
+// (an App Store Connect API key; the .p8 file stays outside git). Anywhere
+// else, the human is told once, clearly, instead of a failure.
+// NOT YET RUN ON A REAL MAC — written against Xcode's documented xcodebuild
+// options; expect the first real run to need adjustments.
+
+const IOS_OUTPUT_DIR = "dist/ios"
+const IOS_BUILD_LOG = "docs/ios-build.log"
+// Shown on the dashboard via /status.json: { state: "unavailable" | "building" | "ready" | "failed", ... }
+let IOS_APP = null
+
+function iosTargeted() {
+  try {
+    const pkg = JSON.parse(readFileSync(join("frontend", "package.json"), "utf-8"))
+    return Boolean({ ...pkg.dependencies, ...pkg.devDependencies }["@capacitor/ios"])
+  } catch {
+    return false
+  }
+}
+
+function iosUploadConfig() {
+  const c = orchestratorConfig.ios || {}
+  return c.teamId && c.ascKeyId && c.ascIssuerId && c.ascKeyPath && existsSync(c.ascKeyPath) ? c : null
+}
+
+// iOS blocks plain HTTP (App Transport Security). NSAllowsLocalNetworking
+// allows it ONLY for the local network — the backend on this computer —
+// and stays allowed for App Store builds. Written into the project's
+// Info.plist (iOS has no generated equivalent of Android's manifest);
+// idempotent. PlistBuddy ships with macOS.
+function allowLanHttpInIosBuild() {
+  const plist = resolve("frontend", "ios", "App", "App", "Info.plist")
+  const buddy = (cmd) => spawnSync("/usr/libexec/PlistBuddy", ["-c", cmd, plist], { encoding: "utf-8" })
+  if (buddy("Print :NSAppTransportSecurity:NSAllowsLocalNetworking").status === 0) return
+  buddy("Add :NSAppTransportSecurity dict") // fails harmlessly if it already exists
+  if (buddy("Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true").status !== 0) throw new Error(`couldn't set NSAllowsLocalNetworking in ${plist}`)
+}
+
+async function buildIosApp() {
+  if (!iosTargeted()) return
+  const ts = () => new Date().toISOString()
+  if (process.platform !== "darwin") {
+    if (!IOS_APP) {
+      IOS_APP = { state: "unavailable", error: "iOS apps can only be built on a Mac (Xcode runs only on macOS)" }
+      appendChatLog({ ts: ts(), from: "orchestrator", text: "🍎 This project targets iOS, but iOS apps can only be built on a Mac — Xcode runs only on macOS. Everything else (the web app, Android) builds here as usual; run the project on a Mac to get the iOS build.", status: "addressed" })
+    }
+    return
+  }
+  if (spawnSync("xcodebuild", ["-version"]).status !== 0) {
+    IOS_APP = { state: "failed", error: "Xcode isn't installed (install it from the Mac App Store, then run: xcode-select --install)" }
+    warn(`Can't build the iOS app — ${IOS_APP.error}.`)
+    return
+  }
+  if (existsSync(join("frontend", "ios", "App", "Podfile")) && spawnSync("pod", ["--version"]).status !== 0) {
+    IOS_APP = { state: "failed", error: "this iOS project uses CocoaPods, which isn't installed (brew install cocoapods)" }
+    warn(`Can't build the iOS app — ${IOS_APP.error}.`)
+    return
+  }
+
+  IOS_APP = { state: "building" }
+  log("Building the iOS app (web build → cap sync → xcodebuild)...")
+  if (!existsSync("docs")) mkdirSync("docs", { recursive: true })
+  writeFileSync(IOS_BUILD_LOG, `iOS build — ${ts()}\n`)
+  const env = { ...process.env }
+  const lanIp = await lanIpAddress()
+  const lanEnv = lanIp ? lanEnvForApk(lanIp) : {}
+  const name = basename(process.cwd())
+  // Outside the repo — DerivedData is large, and nothing in it belongs in git.
+  const derived = join(homedir(), "Library", "Developer", "Xcode", "DerivedData", `agent-hub-${name}`)
+  const step = (command, args, cwd = "frontend", stepEnv = env) => runApkBuildStep(command, args, cwd, stepEnv, IOS_BUILD_LOG)
+  const fail = (error) => {
+    IOS_APP = { state: "failed", error: `${error} — see ${IOS_BUILD_LOG}` }
+    warn(`iOS build failed: ${IOS_APP.error}.`)
+    appendChatLog({ ts: ts(), from: "orchestrator", text: `🍎 The iOS build failed: ${error}. Full output: ${resolve(IOS_BUILD_LOG)}`, status: "addressed" })
+  }
+
+  if (!(await step("npm", ["run", "build"], "frontend", { ...env, ...lanEnv }))) return fail("the web build failed")
+  if (!existsSync(join("frontend", "ios")) && !(await step("npx", ["cap", "add", "ios"]))) return fail("npx cap add ios failed")
+  if (!(await step("npx", ["cap", "sync", "ios"]))) return fail("npx cap sync ios failed")
+  if (lanIp) {
+    try { allowLanHttpInIosBuild() } catch (e) { return fail(e.message) }
+  }
+  const appDir = resolve("frontend", "ios", "App")
+  const container = existsSync(join(appDir, "App.xcworkspace"))
+    ? ["-workspace", join(appDir, "App.xcworkspace")]
+    : ["-project", join(appDir, "App.xcodeproj")]
+
+  // Simulator — no account and no signing needed.
+  if (!(await step("xcodebuild", [...container, "-scheme", "App", "-configuration", "Debug", "-sdk", "iphonesimulator",
+    "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived, "CODE_SIGNING_ALLOWED=NO", "build"]))) {
+    return fail("the Simulator build failed")
+  }
+  const app = join(derived, "Build", "Products", "Debug-iphonesimulator", "App.app")
+  mkdirSync(IOS_OUTPUT_DIR, { recursive: true })
+  const simulatorZip = resolve(IOS_OUTPUT_DIR, `${name}-simulator.zip`)
+  rmSync(simulatorZip, { force: true })
+  if (!existsSync(app) || !(await step("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app, simulatorZip], "."))) {
+    return fail(`no App.app to package at ${app}`)
+  }
+
+  // TestFlight — only with an App Store Connect API key configured.
+  const cfg = iosUploadConfig()
+  let testflight = null
+  if (cfg) {
+    const auth = ["-allowProvisioningUpdates", "-authenticationKeyPath", cfg.ascKeyPath, "-authenticationKeyID", cfg.ascKeyId, "-authenticationKeyIssuerID", cfg.ascIssuerId]
+    const archive = join(derived, "App.xcarchive")
+    const exportOptions = join(derived, "ExportOptions.plist")
+    writeFileSync(exportOptions, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>upload</string>
+  <key>teamID</key><string>${cfg.teamId}</string>
+  <key>signingStyle</key><string>automatic</string>
+</dict></plist>
+`)
+    const archived = await step("xcodebuild", [...container, "-scheme", "App", "-configuration", "Release", "-destination", "generic/platform=iOS",
+      "-archivePath", archive, `DEVELOPMENT_TEAM=${cfg.teamId}`, ...auth, "archive"])
+    const uploaded = archived && await step("xcodebuild", ["-exportArchive", "-archivePath", archive, "-exportOptionsPlist", exportOptions,
+      "-exportPath", join(derived, "export"), ...auth])
+    testflight = uploaded ? { state: "uploaded" } : { state: "failed", error: `${archived ? "the upload" : "the archive"} failed — see ${IOS_BUILD_LOG}` }
+  }
+
+  const backendProblems = lanIp ? await checkApkBackendAccess(lanEnv, "capacitor://localhost") : []
+  IOS_APP = { state: "ready", builtAt: ts(), lanIp, simulatorZip, testflight, testflightConfigured: Boolean(cfg), backendProblems }
+  log(`iOS Simulator build ready: ${simulatorZip}`)
+  appendChatLog({
+    ts: ts(),
+    from: "orchestrator",
+    text: [
+      `🍎 iOS Simulator build ready: ${simulatorZip}`,
+      `Run it on this Mac: unzip it, open Simulator (Xcode → Open Developer Tool → Simulator), and drag App.app onto the simulated iPhone — or run: xcrun simctl install booted <path>/App.app`,
+      testflight?.state === "uploaded"
+        ? `✓ Uploaded to TestFlight — once App Store Connect finishes processing it (usually minutes), testers install it from the TestFlight app on their iPhone.`
+        : testflight
+          ? `⚠ TestFlight: ${testflight.error}`
+          : `For a real iPhone: add your App Store Connect API key to orchestrator.config.json — "ios": { "teamId", "ascKeyId", "ascIssuerId", "ascKeyPath" } (Apple Developer account required; keep the .p8 key file outside the project) — and every build is uploaded to TestFlight too.`,
+      lanIp ? `The app talks to the backend on this computer, at ${lanIp} — the phone (or simulator) must be on the same network, with this computer on.` : `No local-network address was found, so the app calls localhost.`,
+      ...(backendProblems.length ? [`⚠ But the app won't be able to use the backend: ${backendProblems.join(" Also, ")}`] : lanIp ? [`✓ Checked: the backend answers at that address and allows the iOS app's origin.`] : []),
+    ].join("\n"),
+    status: "addressed",
+  })
+}
+
 async function standByUntilNewTask() {
   const context = "No tasks are left in the backlog — this is the only work being handled right now. If this is a wholly new capability, adding it to the backlog means it will be built automatically right after this."
   let announced = null
@@ -3712,6 +3878,7 @@ async function standByUntilNewTask() {
   // The app as built so far — rebuilt below after every handled request,
   // since that may have changed the code.
   await buildAndroidApk()
+  await buildIosApp()
   while (!getNextBacklogTask()) {
     const pendingCount = readChatLog().filter((e) => e.from === "human" && e.status === "pending").length
     const idleEvent = pendingCount ? "orchestrator-idle-notes-pending" : "orchestrator-idle"
@@ -3752,7 +3919,10 @@ async function standByUntilNewTask() {
       if (result.handled) markSingleChatLogAddressed(answer, result.reply)
     }
     announced = null // re-announce where things stand after the work
-    if (!getNextBacklogTask()) await buildAndroidApk() // a new task rebuilds when the backlog is done again
+    if (!getNextBacklogTask()) { // a new task rebuilds when the backlog is done again
+      await buildAndroidApk()
+      await buildIosApp()
+    }
   }
 }
 
@@ -3809,6 +3979,10 @@ async function main() {
     "*.keystore",
     "*.jks",
     "keystore.properties",
+    // Apple signing material (App Store Connect API key, certificates, profiles).
+    "*.p8",
+    "*.p12",
+    "*.mobileprovision",
   ]
   function ensureGitignoreCoversSetupFiles() {
     const existing = existsSync(".gitignore") ? readFileSync(".gitignore", "utf-8") : ""
@@ -3916,6 +4090,9 @@ async function main() {
   if (androidTargeted()) {
     const { missing } = androidToolchain()
     if (missing.length) warn(`This project targets Android, but ${missing.join(" and ")} is missing — the APK can't be built until it's installed.`)
+  }
+  if (iosTargeted() && process.platform !== "darwin") {
+    warn("This project targets iOS, but iOS apps can only be built on a Mac — the iOS build is skipped on this computer.")
   }
   acquireLock()
   await checkLlmAccount()
@@ -5982,6 +6159,8 @@ const RUNTIME_GIT_PATHS = [
   "docs/note-attachments/",
   "docs/android-build.log",
   "dist/android/",
+  "docs/ios-build.log",
+  "dist/ios/",
   "docs/task-state/",
   "docs/cost/.cost-log.json",
 ]
@@ -6037,6 +6216,7 @@ function isSecretFilePath(path) {
   const name = path.split("/").pop()
   return name === ".setup-secrets.json" || name === ".env" || (name.startsWith(".env.") && !name.endsWith(".example"))
     || name === "keystore.properties" || name.endsWith(".keystore") || name.endsWith(".jks") // Android signing key
+    || name.endsWith(".p8") || name.endsWith(".p12") || name.endsWith(".mobileprovision") // Apple signing material
 }
 
 // Credentials that must never land in a commit, whatever file they're in.

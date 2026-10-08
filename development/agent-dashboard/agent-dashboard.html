@@ -692,11 +692,11 @@
     50% { opacity: 0.6; box-shadow: 0 0 0 4px rgba(134, 239, 172, 0); }
   }
   #running-model-badge:empty { display: none; }
-  /* Android APKs (/status.json's androidApk) — one button: building /
+  /* Android APKs and the iOS build (/status.json androidApk / iosApp) — one button each: building /
      ready (opens a small Debug/Release download menu) / failed (opens the
      build log). One control instead of a badge per variant. */
-  #apk-menu { position: relative; display: inline-block; margin-left: 6px; }
-  #apk-badge {
+  .build-menu { position: relative; display: inline-block; margin-left: 6px; }
+  .build-badge {
     font: inherit; font-size: 11px; font-weight: 600; letter-spacing: normal;
     color: #c4b5fd;
     background: rgba(196, 181, 253, 0.12);
@@ -705,25 +705,25 @@
     padding: 2px 8px;
     cursor: pointer;
   }
-  #apk-badge:hover:not(:disabled) { border-color: #c4b5fd; }
-  #apk-badge:disabled { cursor: default; }
-  #apk-badge.failed, #apk-badge.warn { color: #f87171; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.3); }
-  #apk-menu-list {
+  .build-badge:hover:not(:disabled) { border-color: #c4b5fd; }
+  .build-badge:disabled { cursor: default; }
+  .build-badge.failed, .build-badge.warn { color: #f87171; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.3); }
+  .build-menu-list {
     position: absolute; top: 100%; left: 0; margin-top: 6px; z-index: 20;
     display: flex; flex-direction: column; min-width: 240px; padding: 4px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     letter-spacing: normal; font-weight: 400;
   }
-  #apk-menu-list[hidden] { display: none; }
-  #apk-menu-list a, #apk-menu-list .apk-menu-item {
+  .build-menu-list[hidden] { display: none; }
+  .build-menu-list a, .build-menu-list .build-menu-item {
     display: block; padding: 7px 10px; border-radius: 6px;
     font-size: 12px; color: var(--text); text-decoration: none;
   }
-  #apk-menu-list a:hover { background: rgba(196, 181, 253, 0.12); }
-  #apk-menu-list .apk-menu-sub { display: block; font-size: 11px; color: var(--dim); margin-top: 2px; }
-  #apk-menu-list .apk-menu-item.disabled { color: var(--dim); }
-  #apk-menu-list .apk-menu-warning { padding: 7px 10px; font-size: 11px; color: #f87171; border-top: 1px solid var(--border); margin-top: 4px; }
+  .build-menu-list a:hover { background: rgba(196, 181, 253, 0.12); }
+  .build-menu-list .build-menu-sub { display: block; font-size: 11px; color: var(--dim); margin-top: 2px; }
+  .build-menu-list .build-menu-item.disabled { color: var(--dim); }
+  .build-menu-list .build-menu-warning { padding: 7px 10px; font-size: 11px; color: #f87171; border-top: 1px solid var(--border); margin-top: 4px; }
 
   /* A normal row above LIVE STATUS, not fixed-to-viewport overlays — this
      page (unlike the old Electron window these were ported from) already
@@ -868,7 +868,7 @@
 </style>
 </head>
 <body>
-<h1>AGENT DASHBOARD <span id="claude-account-badge" title="LLM provider and account this run is authenticated as"></span><span id="running-model-badge" title="Model each agent is running on right now"></span><span id="apk-menu" hidden><button type="button" id="apk-badge"></button><span id="apk-menu-list" hidden></span></span></h1>
+<h1>AGENT DASHBOARD <span id="claude-account-badge" title="LLM provider and account this run is authenticated as"></span><span id="running-model-badge" title="Model each agent is running on right now"></span><span id="apk-menu" class="build-menu" hidden><button type="button" id="apk-badge" class="build-badge"></button><span id="apk-menu-list" class="build-menu-list" hidden></span></span><span id="ios-menu" class="build-menu" hidden><button type="button" id="ios-badge" class="build-badge"></button><span id="ios-menu-list" class="build-menu-list" hidden></span></span></h1>
 <div id="layout">
   <div id="stage">
     <div id="ring">
@@ -2902,78 +2902,99 @@ let lastSeq = 0;
 let lastFrontendUrl = null;
 let lastFrontendGeneration = null;
 
-// The APK button + its Debug/Release menu. Rebuilt only when the status
-// actually changes — poll() runs every second, and rebuilding an open menu
-// each time would close it under the cursor.
-let lastApkJson = null;
-const apkMenu = document.getElementById("apk-menu");
-const apkBadge = document.getElementById("apk-badge");
-const apkMenuList = document.getElementById("apk-menu-list");
+// The Android and iOS build buttons, each with its own small download menu.
+// A menu is rebuilt only when its status actually changes — poll() runs
+// every second, and rebuilding an open menu would close it under the cursor.
+function makeBuildMenu({ menuId, badgeId, listId, icon, plural, logUrl, items }) {
+  const menu = document.getElementById(menuId);
+  const badge = document.getElementById(badgeId);
+  const list = document.getElementById(listId);
+  let last = null;
+  let state = null;
 
-function renderApkMenu(apk) {
-  const json = JSON.stringify(apk || null);
-  if (json === lastApkJson) return;
-  lastApkJson = json;
-  apkMenu.hidden = !apk;
-  apkMenuList.hidden = true;
-  apkMenuList.innerHTML = "";
-  if (!apk) return;
-  const problems = apk.backendProblems || [];
-  apkBadge.className = apk.state === "failed" ? "failed" : problems.length ? "warn" : "";
-  apkBadge.disabled = apk.state === "building";
-  if (apk.state === "building") {
-    apkBadge.textContent = "📱 Building APKs…";
-    apkBadge.title = "Web build → cap sync → Gradle (debug + release)";
-    return;
-  }
-  if (apk.state === "failed") {
-    apkBadge.textContent = "📱 APK build failed";
-    apkBadge.title = `${apk.error || ""} — click for the build log`;
-    return;
-  }
-  apkBadge.textContent = problems.length ? "📱 APKs ⚠ ▾" : "📱 APKs ▾";
-  apkBadge.title = `Built ${new Date(apk.builtAt).toLocaleString()}`;
-  const item = (variant, label, sub, path) => {
-    if (!path) {
+  badge.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (state?.state === "failed") return window.open(logUrl, "_blank");
+    if (state?.state === "ready") list.hidden = !list.hidden;
+  });
+  document.addEventListener("click", (e) => {
+    if (!menu.contains(e.target)) list.hidden = true;
+  });
+
+  const entry = ({ href, label, sub, missing }) => {
+    if (missing) {
       const el = document.createElement("span");
-      el.className = "apk-menu-item disabled";
-      el.textContent = `${label} — not built`;
+      el.className = "build-menu-item disabled";
+      el.textContent = label;
       const why = document.createElement("span");
-      why.className = "apk-menu-sub";
-      why.textContent = apk.releaseError || "";
+      why.className = "build-menu-sub";
+      why.textContent = missing;
       el.appendChild(why);
       return el;
     }
     const a = document.createElement("a");
-    a.href = `/android-apk?variant=${variant}`;
+    a.href = href;
     a.textContent = label;
-    a.title = path;
     const s = document.createElement("span");
-    s.className = "apk-menu-sub";
+    s.className = "build-menu-sub";
     s.textContent = sub;
     a.appendChild(s);
     return a;
   };
-  apkMenuList.append(
-    item("debug", "⬇ Debug APK", "For testing — inspectable from chrome://inspect", apk.variants?.debug),
-    item("release", "⬇ Release APK", "Signed with this project's key — optimized", apk.variants?.release),
-  );
-  if (problems.length) {
-    const w = document.createElement("div");
-    w.className = "apk-menu-warning";
-    w.textContent = `⚠ The app can't use the backend yet: ${problems.join(" ")}`;
-    apkMenuList.appendChild(w);
-  }
+
+  return function render(next) {
+    const json = JSON.stringify(next || null);
+    if (json === last) return;
+    last = json;
+    state = next || null;
+    menu.hidden = !state;
+    list.hidden = true;
+    list.innerHTML = "";
+    if (!state) return;
+    const problems = state.backendProblems || [];
+    badge.classList.toggle("failed", state.state === "failed" || state.state === "unavailable");
+    badge.classList.toggle("warn", problems.length > 0);
+    badge.disabled = state.state === "building" || state.state === "unavailable";
+    if (state.state === "building") {
+      badge.textContent = `${icon} Building ${plural}…`;
+      badge.title = "";
+      return;
+    }
+    if (state.state === "unavailable" || state.state === "failed") {
+      badge.textContent = `${icon} ${state.state === "unavailable" ? `No ${plural} on this computer` : "Build failed"}`;
+      badge.title = state.state === "failed" ? `${state.error || ""} — click for the build log` : state.error || "";
+      return;
+    }
+    badge.textContent = `${icon} ${plural}${problems.length ? " ⚠" : ""} ▾`;
+    badge.title = `Built ${new Date(state.builtAt).toLocaleString()}`;
+    for (const it of items(state)) list.appendChild(entry(it));
+    if (problems.length) {
+      const w = document.createElement("div");
+      w.className = "build-menu-warning";
+      w.textContent = `⚠ The app can't use the backend yet: ${problems.join(" ")}`;
+      list.appendChild(w);
+    }
+  };
 }
 
-apkBadge.addEventListener("click", (e) => {
-  e.stopPropagation();
-  const apk = lastApkJson ? JSON.parse(lastApkJson) : null;
-  if (apk?.state === "failed") return window.open("/docs/android-build.log", "_blank");
-  if (apk?.state === "ready") apkMenuList.hidden = !apkMenuList.hidden;
+const renderApkMenu = makeBuildMenu({
+  menuId: "apk-menu", badgeId: "apk-badge", listId: "apk-menu-list",
+  icon: "📱", plural: "APKs", logUrl: "/docs/android-build.log",
+  items: (apk) => [
+    { href: "/android-apk?variant=debug", label: "⬇ Debug APK", sub: "For testing — inspectable from chrome://inspect", missing: apk.variants?.debug ? null : "not built" },
+    { href: "/android-apk?variant=release", label: "⬇ Release APK", sub: "Signed with this project's key — optimized", missing: apk.variants?.release ? null : `not built — ${apk.releaseError || ""}` },
+  ],
 });
-document.addEventListener("click", (e) => {
-  if (!apkMenu.contains(e.target)) apkMenuList.hidden = true;
+
+const renderIosMenu = makeBuildMenu({
+  menuId: "ios-menu", badgeId: "ios-badge", listId: "ios-menu-list",
+  icon: "🍎", plural: "iOS builds", logUrl: "/docs/ios-build.log",
+  items: (ios) => [
+    { href: "/ios-simulator", label: "⬇ Simulator build", sub: "Unzip, then drag App.app onto the iOS Simulator" },
+    ios.testflight?.state === "uploaded"
+      ? { label: "✓ TestFlight", missing: "Uploaded — testers install it from the TestFlight app" }
+      : { label: "TestFlight", missing: ios.testflight?.error || "Not configured — see the Chat for how to add your App Store Connect key" },
+  ],
 });
 
 async function poll() {
@@ -2992,6 +3013,7 @@ async function poll() {
       ? `${providerLabel} · ${account}`
       : account;
     renderApkMenu(data.androidApk);
+    renderIosMenu(data.iosApp);
 
     // Just the model name(s) — the glowing node already says which agent.
     // In parallel, each distinct model once: "claude-sonnet-5 · claude-opus-5".

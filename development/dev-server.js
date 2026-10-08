@@ -90,6 +90,10 @@ const REQUIRED_GITIGNORE_PATTERNS = [
   "*.keystore",
   "*.jks",
   "keystore.properties",
+  // Apple signing material.
+  "*.p8",
+  "*.p12",
+  "*.mobileprovision",
   // task-builder.js's runtime state — keep in sync with its RUNTIME_GIT_PATHS.
   // Ignored from the very first commit, so the dashboard feed never gets
   // tracked and then blocks a later branch switch.
@@ -103,6 +107,8 @@ const REQUIRED_GITIGNORE_PATTERNS = [
   "docs/note-attachments/",
   "docs/android-build.log",
   "dist/android/",
+  "docs/ios-build.log",
+  "dist/ios/",
   "docs/task-state/",
   "docs/cost/.cost-log.json",
 ]

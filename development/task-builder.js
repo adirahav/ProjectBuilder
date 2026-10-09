@@ -5321,6 +5321,10 @@ function extractSessionLimitReset(text) {
   return m ? m[1] : null
 }
 
+// The one pending "session limit — press Continue" question, shared by every
+// agent stopped on it (see the SESSION_LIMIT branch below).
+let sessionLimitWait = null
+
 async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation = agentKey, attempt = 0 }) {
   const kind = lastSpawnError?.kind || "FAILED"
   const raw = (lastSpawnError?.raw || "").trim()
@@ -5394,7 +5398,19 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     printRed(`${label} failed ${MAX_AUTO_RETRIES + 1} times in a row on the LLM connection. This is not a problem in your code. Check your internet connection and https://status.anthropic.com (or Cursor's status page).`)
     await askUserInput(`Press Enter to try ${label} again (it continues from where it stopped): `, { expectsText: false })
   } else if (kind === "SESSION_LIMIT") {
-    await askUserInput(`Wait for the limit to reset${resetsAt ? ` (${resetsAt})` : ""} or switch account, then press Enter to retry ${label}: `, { expectsText: false })
+    // One limit, one question: agents running in parallel all hit the same
+    // account limit, and each used to queue its own "press Enter" — confirmed
+    // live: one limit, five Continue presses. The first one asks; the others
+    // wait on that same answer, and one Continue resumes them all.
+    if (!sessionLimitWait) {
+      sessionLimitWait = askUserInput(
+        `Wait for the limit to reset${resetsAt ? ` (${resetsAt})` : ""} or switch account, then press Continue — every agent that stopped on it resumes where it left off: `,
+        { expectsText: false },
+      ).finally(() => { sessionLimitWait = null })
+    } else {
+      log(`${label} hit the same session limit — it resumes together with the others when you press Continue.`)
+    }
+    await sessionLimitWait
   } else if (kind === "NOT_INSTALLED") {
     await askUserInput(`Install the '${llmBin()}' CLI (or fix PATH), then press Enter to retry ${label}: `, { expectsText: false })
   } else {

@@ -2855,9 +2855,11 @@ async function initDashboard() {
 // because the category is "backend" would visually claim work is happening
 // somewhere it isn't. `category` still drives which voice cue plays and
 // which color the glow uses — only the "which nodes glow" question is keys-based.
-function setActiveCategory(category, keys) {
+// `idle`: nothing is actually running (e.g. a session limit is waiting on
+// Continue) — no node glows, though the label still names who stopped.
+function setActiveCategory(category, keys, { idle = false } = {}) {
   currentThinkingCategory = category || "orchestrator";
-  const activeKeys = new Set(keys && keys.length ? keys : (CATEGORY_TO_KEYS[category] || []));
+  const activeKeys = idle ? new Set() : new Set(keys && keys.length ? keys : (CATEGORY_TO_KEYS[category] || []));
   // The hub is a pure category node (not a real running service) — light it
   // up in step with whichever specific backend service is actually active,
   // so the orchestrator→backend beam and hub glow track real work too.
@@ -3069,7 +3071,9 @@ async function poll() {
     // Live text/highlight — refreshed by every output line, tracks who's
     // talking right now.
     const category = data.category || "orchestrator";
-    setActiveCategory(category, data.keys);
+    // During a session limit nothing runs until Continue — confirmed live:
+    // the agent that hit it kept glowing as if it were still working.
+    setActiveCategory(category, data.keys, { idle: Boolean(data.sessionLimit) });
     thinkingPaused = !!(data.awaitingInput || (data.lastEvent && PAUSE_ON_EVENTS.has(data.lastEvent.event)));
     document.getElementById("active-message").textContent = data.message || "…";
     document.getElementById("active-updated").textContent = data.updatedAt

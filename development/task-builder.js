@@ -3190,6 +3190,33 @@ function keepSystemAwake() {
 // hand. Findings become one backlog task, which runs through the normal
 // pipeline (plan, agents, QA, security) — then the audit runs again.
 
+// Things only the human can do, outside the code (change an exposed
+// password, a cloud-console setting...). The Security Agent lists them as
+// "HUMAN ACTION REQUIRED:" lines instead of blocking on them — confirmed
+// live: an exposed DB password was a blocking finding no agent could fix,
+// the fix rounds ran out and the whole run stopped. Each is posted to the
+// Chat once (remembered across runs), and the run goes on.
+const HUMAN_ACTIONS_STATE = `${STATE_DIR}/human-actions.json`
+function humanActionsIn(reportPath) {
+  if (!existsSync(reportPath)) return []
+  return [...readFileSync(reportPath, "utf-8").matchAll(/^\s*HUMAN ACTION REQUIRED:\s*(.+?)\s*$/gim)].map((m) => m[1])
+}
+function postHumanActions(actions, source) {
+  let posted = []
+  try { posted = JSON.parse(readFileSync(HUMAN_ACTIONS_STATE, "utf-8")) } catch {}
+  const fresh = [...new Set(actions)].filter((a) => !posted.includes(a))
+  if (!fresh.length) return
+  appendChatLog({
+    ts: new Date().toISOString(),
+    from: "orchestrator",
+    text: `👤 Action needed from you (${source}) — only a person can do this, outside the code; the run continues meanwhile:\n${fresh.map((a) => `• ${a}`).join("\n")}`,
+    status: "addressed",
+  })
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(HUMAN_ACTIONS_STATE, JSON.stringify([...posted, ...fresh], null, 2))
+  emitEvent("attention-needed", "orchestrator", `${fresh.length} action(s) need you — see the Chat.`)
+}
+
 const SECURITY_AUDIT_STATE = `${STATE_DIR}/security-audit.json`
 const repoHasCommits = () => GIT_ENABLED && git(["rev-parse", "--verify", "HEAD"]).status === 0
 const SECURITY_AUDIT_MAX_FIX_ROUNDS = 2
@@ -3204,10 +3231,12 @@ function captureOutput(command, args, cwd) {
   })
 }
 
-// Facts, checked by this script itself. Each: { check, ok: true|false|null, detail } (null = couldn't check).
+// Facts, checked by this script itself. Each: { check, ok: true|false|null, detail, humanAction? }
+// (null = couldn't check). `humanAction`: a failure no code change can fix —
+// a secret already in git history stays there; the fix is changing it.
 async function automatedSecurityChecks() {
   const results = []
-  const add = (check, ok, detail) => results.push({ check, ok, detail })
+  const add = (check, ok, detail, humanAction = false) => results.push({ check, ok, detail, humanAction })
   const services = BACKEND_SERVICE_KEYS.filter((k) => existsSync(join("backend", k, "package.json")))
   const gateway = services.find((k) => /gateway/i.test(k))
   const lanIp = await lanIpAddress()
@@ -3253,10 +3282,14 @@ async function automatedSecurityChecks() {
       bad ? `npm audit: ${counts.critical || 0} critical, ${counts.high || 0} high — run "npm --prefix ${dir} audit" for details` : "npm audit: none")
   }
 
+  const leaks = findSecretsOutsideGitignore()
+  add("no secrets in files git would commit", leaks.length === 0,
+    leaks.length ? `${leaks.map((l) => `${l.file}${l.line ? `:${l.line}` : ""}`).join(", ")} — move each value to a gitignored env file` : "none, committed or not")
+
   if (repoHasCommits()) {
     const everCommitted = [...new Set(git(["log", "--all", "--format=", "--name-only"], { maxBuffer: 64 * 1024 * 1024 }).stdout.split("\n").map((l) => l.trim()).filter(isSecretFilePath))]
     add("no secrets file was ever committed", everCommitted.length === 0,
-      everCommitted.length ? `in git history: ${everCommitted.join(", ")} — every secret in them must be changed` : "none in history")
+      everCommitted.length ? `in git history: ${everCommitted.join(", ")} — every secret in them must be changed` : "none in history", true)
     const log = git(["log", "--all", "-p", "--extended-regexp", "--format=@@commit %h", "-G", "mongodb(\\+srv)?://[^:/@ ]+:[^@ ]+@|PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-ant-|gh[pousr]_"], { maxBuffer: 256 * 1024 * 1024 }).stdout || ""
     const commits = new Set()
     let current = null
@@ -3265,7 +3298,7 @@ async function automatedSecurityChecks() {
       else if (line.startsWith("+") && !line.startsWith("+++") && containsCredential(line)) commits.add(current)
     }
     add("no credential in any committed file", commits.size === 0,
-      commits.size ? `credentials added in commit(s) ${[...commits].join(", ")} — they stay in history: change them` : "none in history")
+      commits.size ? `credentials added in commit(s) ${[...commits].join(", ")} — they stay in history: change them` : "none in history", true)
   }
   return results
 }
@@ -3282,7 +3315,10 @@ async function runSecurityAuditIfNeeded() {
   emitEvent("agent-start", "security", "Security audit of the whole codebase")
   log("Backlog done — auditing the whole codebase for security problems (automated checks, then the Security Agent)...")
   const checks = await automatedSecurityChecks()
-  const failedChecks = checks.filter((c) => c.ok === false)
+  // Failures code can fix vs. ones only the human can (secrets in history).
+  const failedChecks = checks.filter((c) => c.ok === false && !c.humanAction)
+  const humanCheckActions = checks.filter((c) => c.ok === false && c.humanAction)
+    .map((c) => `${c.detail.replace(/ — .*$/, "")}: change every password/key that was in them (e.g. the database password in your cloud console), then update it in backend/.env.shared — removing the file doesn't help, git history keeps it.`)
   const table = [
     "| Check | Result | Detail |",
     "|---|---|---|",
@@ -3309,6 +3345,7 @@ async function runSecurityAuditIfNeeded() {
         table,
         ``,
         `Report only — don't change any code or write test files. For each finding: severity (critical/high/medium/low), file:line evidence, why it's exploitable, and the concrete fix. Mark anything that's a product decision rather than a bug as NEEDS HUMAN DECISION, with the options.`,
+        `Anything only a person can do outside the repository (e.g. changing a password that's in git history — the history checks above are exactly that) is not a finding: list it as a \`HUMAN ACTION REQUIRED:\` line per your instructions, and don't count it in FINDINGS.`,
         `End with \`FINDINGS: <n>\` and then \`STATUS: DONE\` if n is 0, otherwise \`STATUS: BLOCKED\`.`,
       ].join("\n"),
     })
@@ -3319,6 +3356,7 @@ async function runSecurityAuditIfNeeded() {
   // The facts go into the report too, ahead of the agent's own findings.
   if (existsSync(reportPath)) writeFileSync(reportPath, `# Security audit — ${new Date().toLocaleString()}\n\n## Automated checks\n\n${table}\n\n## Security Agent review\n\n${readFileSync(reportPath, "utf-8")}`)
 
+  postHumanActions([...humanCheckActions, ...humanActionsIn(reportPath)], "security audit")
   const findings = Number((existsSync(reportPath) ? readFileSync(reportPath, "utf-8") : "").match(/^\s*FINDINGS\s*:\s*(\d+)/im)?.[1] ?? 0)
   const clean = !agentBlocked && failedChecks.length === 0
   mkdirSync(STATE_DIR, { recursive: true })
@@ -4585,6 +4623,7 @@ async function main() {
       await ensureBackendServicesRunning().catch(() => {})
     }
     const liveGatePath = reports.qa.replace(/-qa\.md$/, "") + "-live-gate.md"
+    const secretScanPath = reports.qa.replace(/-qa\.md$/, "") + "-secret-scan.md"
 
     // Verification (QA + Security + the live gate) runs in a loop: a
     // finding is sent back to the agents that own the broken code, the
@@ -4606,7 +4645,7 @@ async function main() {
         } catch (e) {
           if (!(e instanceof AgentBlockedError)) throw e
           parallelActiveKeys = null
-          const findings = collectVerificationFindings([reports.qa, reports.security, liveGatePath])
+          const findings = collectVerificationFindings([reports.qa, reports.security, liveGatePath, secretScanPath])
           let choice = "f"
           // Findings about the running environment (a port held by another
           // project, a stale process) aren't in anyone's code — restarting the
@@ -4624,15 +4663,37 @@ async function main() {
             printRed(`Verification still fails after ${round} automatic fix round(s): ${e.message}`)
             emitEvent("attention-needed", "orchestrator", `Verification still fails after ${round} fix round(s) — your decision is needed`)
             const answer = await askUserInput(
-              `Verification still fails after ${round} automatic fix round(s) — ${e.message}\nWhat now? (f = one more fix round by the agents / r = I fixed it myself, re-check / s = stop the run): `,
+              `Verification still fails after ${round} automatic fix round(s) — ${e.message}\nWhat now? (f = one more fix round by the agents / r = I fixed it myself, re-check / a = accept the risk and continue / s = stop the run): `,
               { choices: [
                 { label: "Agents: one more fix round", value: "f" },
                 { label: "I fixed it myself — re-check", value: "r" },
+                { label: "Accept the risk — continue", value: "a" },
                 { label: "Stop the run", value: "s" },
               ] },
             )
             choice = answer.trim().toLowerCase()[0] || "f"
             if (choice === "s") throw e
+            if (choice === "a") {
+              // A documented risk acceptance — the human decided these
+              // remaining findings don't block this task. Recorded next to
+              // the reports, so it's never a silent pass.
+              const acceptancePath = reports.qa.replace(/-qa\.md$/, "") + "-risk-accepted.md"
+              ensureDirFor(acceptancePath)
+              writeFileSync(acceptancePath, [
+                `# Risk accepted — ${task.title}`,
+                ``,
+                `Time: ${new Date().toISOString()}`,
+                `Accepted by: the human, at the verification gate, after ${round} fix round(s).`,
+                `Open at the time: ${e.message}`,
+                ``,
+                `## The open findings, as reported`,
+                ``,
+                findings,
+              ].join("\n"))
+              warn(`Risk accepted by you — continuing with the open findings recorded in ${acceptancePath}.`)
+              appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `⚠ You accepted the risk for "${task.title}" — the task continues with its open findings recorded in ${resolve(acceptancePath)}.`, status: "addressed" })
+              break
+            }
           } else {
             warn(`Verification found problems (${e.message}) — sending them to the agents to fix (automatic round ${round + 1}/${MAX_AUTO_FIX_ROUNDS}).`)
             emitEvent("verification-failed", "orchestrator", "Verification found problems — sending the task back for fixes")
@@ -4644,17 +4705,36 @@ async function main() {
             if (!fixed) round = Math.max(round, MAX_AUTO_FIX_ROUNDS - 1)
           }
           // Fresh verification: every report reruns, against restarted services.
-          for (const p of [reports.qa, reports.security, liveGatePath]) {
+          for (const p of [reports.qa, reports.security, liveGatePath, secretScanPath]) {
             for (const f of [p, `${p}.blocked.md`]) if (existsSync(f)) rmSync(f)
           }
           await restartServicesForRecheck()
         }
       }
     } finally {
+      postHumanActions(humanActionsIn(reports.security), `task "${task.title}"`)
       await switchToDevelopmentDb()
     }
 
     async function runVerification() {
+    // Secrets in any file git would commit — checked first (it's quick), but
+    // reported after QA/Security ran, so one fix round gets everything.
+    const secretLeaks = findSecretsOutsideGitignore()
+    ensureDirFor(secretScanPath)
+    writeFileSync(secretScanPath, secretLeaks.length
+      ? [
+          `# Secret scan — FAIL`,
+          ``,
+          `Files git would commit (tracked, or new and not in .gitignore) that hold secrets. The values themselves are deliberately not repeated here.`,
+          ``,
+          ...secretLeaks.map((l) => `- ${l.file}${l.line ? `:${l.line}` : ""} — ${l.why}`),
+          ``,
+          `Fix: move each value into the service's gitignored env file and read it from the environment (an \`.example\` file keeps only a placeholder); a secrets file that must exist locally gets added to .gitignore. If the value was already committed, also list changing it as a HUMAN ACTION REQUIRED.`,
+          ``,
+          `FINDINGS: ${secretLeaks.length}`,
+          `STATUS: BLOCKED`,
+        ].join("\n")
+      : `# Secret scan — PASS\n\nNo secrets in any file git would commit.\n\nFINDINGS: 0\nSTATUS: DONE\n`)
     const liveFrontendUrl = (await isOurFrontendAt(FRONTEND_DEV_URL)) ? FRONTEND_DEV_URL : null
     // Only meaningful when BOTH are actually running this task — if one is
     // out of scope, the other is genuinely solo and gets its own ordinary
@@ -4734,6 +4814,10 @@ async function main() {
     // to another project). Re-run on every attempt, never cached.
     if (inScope(task, "frontend") || inScope(task, "qa")) {
       await runLiveAppGateOrThrow(liveGatePath)
+    }
+    if (secretLeaks.length) {
+      printRed(`Secret scan: ${secretLeaks.length} secret(s) in files git would commit — see ${secretScanPath}`)
+      throw new AgentBlockedError(`Secret scan found ${secretLeaks.length} secret(s) in files git would commit — see ${secretScanPath}`)
     }
     }
 
@@ -5357,7 +5441,7 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     raw || "(no output captured)",
     "```",
   ].join("\n")
-  writeFileSync(statusPath, statusContent, "utf-8")
+  writeFileSync(statusPath, redactCredentials(statusContent), "utf-8")
 
   printRed(`${label}: BLOCKED — ${reason}`)
   if (raw) printRed(raw)
@@ -5758,7 +5842,7 @@ async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, ag
   if (existsSync(blockedStatusPath)) rmSync(blockedStatusPath)
 
   ensureDirFor(outputFile)
-  writeFileSync(outputFile, stdout, "utf-8")
+  writeFileSync(outputFile, redactCredentials(stdout), "utf-8") // reports are committed — never with a live credential in them
   // Safety net for exactly the failure confirmed live: a report whose own
   // prose says something is blocked ("Marked BLOCKED, not DONE, since core
   // AC's cannot pass...") but whose literal final line still says
@@ -6375,6 +6459,19 @@ function containsCredential(text) {
   })
 }
 
+// Masks credentials in text this script writes to files git may commit —
+// agent reports above all. Confirmed live: two Security reports quoted the
+// project's real Atlas connection string, password included, into
+// docs/agent-reports/. The masked form still shows WHICH credential is meant.
+function redactCredentials(text) {
+  return String(text)
+    .replace(/(mongodb(?:\+srv)?:\/\/[^\s:/@'"`]+:)([^\s@'"`]+)(@)/gi, (m, head, pw, at) => (PLACEHOLDER_SECRET.test(pw) ? m : `${head}*****${at}`))
+    .replace(/-----BEGIN ([A-Z ]*)PRIVATE KEY-----[\s\S]*?-----END \1PRIVATE KEY-----/g, "[private key redacted]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "AKIA****************")
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{20,}/g, "sk-ant-*****")
+    .replace(/\bgh([pousr])_[A-Za-z0-9]{36,}\b/g, "gh$1_*****")
+}
+
 // Unstages every staged file that is a secrets file or contains a credential.
 // Returns what was kept out. A file HEAD already has goes back to HEAD's
 // version in the index (never deleted from the repo by this); a new one is
@@ -6402,6 +6499,47 @@ function keepSecretsOutOfCommit() {
     writeAgentStatus("orchestrator", `⚠ Kept secrets out of the commit: ${keptOut.join(", ")}`)
   }
   return keptOut
+}
+
+// Every file that git WOULD commit — tracked, or new and not excluded by
+// .gitignore — scanned for secrets right where it sits, committed or not.
+// Run in every task's verification: a secret is caught the moment an agent
+// writes it, not at commit time (keepSecretsOutOfCommit) or after a push.
+// Without git, every project file outside the usual build/dependency folders.
+// Returns [{ file, line?, why }] — never the secret itself.
+function findSecretsOutsideGitignore() {
+  let files
+  if (GIT_ENABLED) {
+    files = listFiles(["."], ["ls-files", "--cached", "--others", "--exclude-standard"])
+  } else {
+    files = []
+    const skip = new Set(["node_modules", ".git", "dist", "build", "coverage", ".vite", ".gradle"])
+    const walk = (d) => {
+      let entries = []
+      try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
+      for (const e of entries) {
+        if (skip.has(e.name)) continue
+        const p = d === "." ? e.name : `${d}/${e.name}`
+        if (e.isDirectory()) walk(p)
+        else if (!isSecretFilePath(p)) files.push(p) // without git, env files are where secrets belong
+      }
+    }
+    walk(".")
+  }
+  const leaks = []
+  for (const file of files) {
+    if (!existsSync(file)) continue // tracked but deleted on disk
+    if (isSecretFilePath(file)) { leaks.push({ file, why: "a secrets file .gitignore doesn't exclude — it would be committed" }); continue }
+    let content
+    try {
+      if (statSync(file).size > 2 * 1024 * 1024) continue
+      content = readFileSync(file)
+    } catch { continue }
+    if (content.includes(0)) continue // binary
+    const lines = content.toString("utf-8").split("\n")
+    lines.forEach((text, i) => { if (containsCredential(text)) leaks.push({ file, line: i + 1, why: "a credential (password / private key / API key) in a file git would commit" }) })
+  }
+  return leaks
 }
 
 // Stops tracking secrets files an earlier commit already added. Their content

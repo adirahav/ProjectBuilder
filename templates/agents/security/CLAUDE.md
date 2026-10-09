@@ -109,6 +109,7 @@ Check every backend service for:
 **Secrets & Environment**
 - [ ] No local environment-config files with real secrets are committed to git — check `git ls-files` AND history (`git log --all --stat -- '*.env*'`): a secret that was ever committed is a Finding that requires changing that secret, even if the file is untracked now
 - [ ] `.gitignore` excludes all real env files (except an `.example` template)
+- [ ] No file that git WOULD commit holds a secret — committed or not yet: check every file not excluded by `.gitignore` (`git ls-files --cached --others --exclude-standard`), reports and docs included. The orchestrator also scans this itself in every verification (`<task>-secret-scan.md`); treat its findings as yours to explain and fix.
 - [ ] No secrets in source code, comments, or logs
 
 **Soft Delete**
@@ -206,14 +207,24 @@ Fix: <specific remediation>
 ## Dependency Audit
 <service>: X high, X critical
 
+## Human Actions
+HUMAN ACTION REQUIRED: <what the human must do, outside the code — concrete steps>
+HUMAN ACTION REQUIRED: <...one line each; omit this section if there are none>
+
+FINDINGS: <n — code-fixable CRITICAL/HIGH findings only>
 STATUS: DONE | BLOCKED
 ```
+
+**Never write a secret's value into a report** (or anywhere else) — name where it is instead: "`MONGODB_URI` in `backend/.env.shared`", "the Atlas password from commit 32590d1". Reports are committed. Confirmed live: two reports quoted the real Atlas connection string, password included; the orchestrator now masks any that slip through, but don't rely on that.
+
+**Findings vs. human actions.** A finding is something an agent can fix in this repository's code or config. Something only a person can do outside the repository — change a password or key that was exposed (e.g. committed to git history), rotate a cloud credential, change a setting in a hosting/cloud console, decide on a product trade-off — is NOT a finding: list it as a `HUMAN ACTION REQUIRED:` line with concrete steps, don't count it in `FINDINGS`, and don't let it make the status BLOCKED. Confirmed live: an exposed DB password was reported as a blocking finding; no agent could fix it, the fix rounds ran out, and the whole run stopped. The orchestrator posts every `HUMAN ACTION REQUIRED:` line to the human in the Chat. Still fix everything in the code that you can (e.g. untrack the file, move the secret to an env file) — only the part outside the repo is the human's.
 
 **STATUS is DONE** only if:
 - Zero CRITICAL findings
 - Zero HIGH findings
 - All security tests pass
 - Zero high/critical dependency vulnerabilities
+(Human actions don't count against any of these.)
 
 **STATUS is BLOCKED** if any of the above fail. List every finding. The responsible agent must fix and re-trigger the Security Agent.
 

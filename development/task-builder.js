@@ -3908,6 +3908,42 @@ function recordBuild(stateFile, fingerprint) {
 const ANDROID_BUILD_STATE = `${STATE_DIR}/android-build.json`
 const IOS_BUILD_STATE = `${STATE_DIR}/ios-build.json`
 
+// When the post-build check finds the backend blocking the mobile app
+// through CORS, that's a code fix, not just a warning: it becomes a backlog
+// task, run through the normal pipeline right away; the apps are rebuilt and
+// re-checked afterwards. Confirmed live: the check reported it in the Chat,
+// and the human still found out from a CORS error on the phone. Capped like
+// the security audit, so a fix that doesn't take can't loop forever.
+// Returns true if it added a task.
+const MOBILE_CORS_STATE = `${STATE_DIR}/mobile-cors.json`
+const MOBILE_CORS_TASK_TITLE = "Let the mobile app reach the backend (CORS)"
+function queueMobileBackendFix() {
+  const problems = [...(ANDROID_APK?.backendProblems || []), ...(IOS_APP?.backendProblems || [])].filter((p) => /CORS/.test(p))
+  let state = {}
+  try { state = JSON.parse(readFileSync(MOBILE_CORS_STATE, "utf-8")) } catch {}
+  mkdirSync(STATE_DIR, { recursive: true })
+  if (!problems.length) {
+    if (state.fixRounds) writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds: 0 }, null, 2))
+    return false
+  }
+  if (readFileSync(BACKLOG_FILE, "utf-8").split("\n").some((l) => /^\s*-\s*\[ \]/.test(l) && l.includes(MOBILE_CORS_TASK_TITLE))) return false // already queued
+  const fixRounds = state.fixRounds || 0
+  if (fixRounds >= 2) {
+    if (!state.toldHuman) {
+      appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `⚠ The backend still blocks the mobile app after ${fixRounds} fix tasks: ${problems.join(" ")} — not adding another one automatically; send a note if you want it retried.`, status: "addressed" })
+      writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds, toldHuman: true }, null, 2))
+    }
+    return false
+  }
+  const services = BACKEND_SERVICE_KEYS.filter((k) => existsSync(join("backend", k, "package.json")))
+  const text = readFileSync(BACKLOG_FILE, "utf-8")
+  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${MOBILE_CORS_TASK_TITLE} — allow the app's origins http://localhost, https://localhost and capacitor://localhost next to the web frontend's origin, never "*"; found by the build check: ${problems.join(" ").replace(/\|/g, "/")} | scope: ${[...services, "qa", "security"].join(",")}\n`)
+  writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds: fixRounds + 1 }, null, 2))
+  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The backend blocks the mobile app (CORS) — added a backlog task to fix it; it runs now, and the apps are rebuilt and re-checked afterwards.`, status: "addressed" })
+  log("The backend blocks the mobile app (CORS) — added a fix task to the backlog.")
+  return true
+}
+
 // At startup: what the build menus show before this run builds anything —
 // the APKs / Simulator build an earlier run left in dist/, or "not built
 // yet". Without this, a project targeting Android had no build button at
@@ -3947,6 +3983,7 @@ async function standByUntilNewTask() {
   // since that may have changed the code.
   await buildAndroidApk()
   await buildIosApp()
+  if (queueMobileBackendFix()) return // the backend blocks the app — fixed as a task first
   while (!getNextBacklogTask()) {
     const pendingCount = readChatLog().filter((e) => e.from === "human" && e.status === "pending").length
     const idleEvent = pendingCount ? "orchestrator-idle-notes-pending" : "orchestrator-idle"
@@ -3990,6 +4027,7 @@ async function standByUntilNewTask() {
     if (!getNextBacklogTask()) { // a new task rebuilds when the backlog is done again
       await buildAndroidApk()
       await buildIosApp()
+      queueMobileBackendFix() // a queued fix task ends this loop
     }
   }
 }

@@ -715,7 +715,7 @@ async function initWizard() {
 function collectDraftFields() {
   const fields = {}
   for (const [k, v] of new FormData(form).entries()) fields[k] = v
-  ;["cfg-projectName", "cfg-figmaKey", "cfg-linearTeamId", "cfg-jiraProjectKey", "cfg-githubRepo", "cfg-mongoUri"].forEach((id) => {
+  ;["cfg-projectName", "cfg-figmaKey", "cfg-linearTeamId", "cfg-jiraProjectKey", "cfg-githubRepo"].forEach((id) => {
     const el = document.getElementById(id)
     if (el) fields[id] = el.value
   })

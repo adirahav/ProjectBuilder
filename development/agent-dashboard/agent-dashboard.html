@@ -696,6 +696,9 @@
      ready (opens a small Debug/Release download menu) / failed (opens the
      build log). One control instead of a badge per variant. */
   .build-menu { position: relative; display: inline-block; margin-left: 6px; }
+  /* display above would otherwise beat the hidden attribute — an empty
+     button showed with nothing built yet (confirmed live). */
+  .build-menu[hidden] { display: none; }
   .build-badge {
     font: inherit; font-size: 11px; font-weight: 600; letter-spacing: normal;
     color: #c4b5fd;
@@ -1348,11 +1351,14 @@ let cuePlaying = false;
 let blockedCue = null; // { cue, at } — last cue the browser refused
 
 const soundToggleBtn = document.getElementById("sound-toggle");
+// Just "Voice on" / "Voice off". While the browser still blocks sound (no
+// click on the page yet), it reads "Voice on" with the highlight, and the
+// tooltip explains — any click on the page, this button included, unlocks it.
 function renderSoundButton() {
-  soundToggleBtn.textContent = !soundEnabled
-    ? "🔇 Voice cues off"
-    : audioUnlocked ? "🔊 Voice cues on" : "🔇 Click to enable voice cues";
-  soundToggleBtn.classList.toggle("needs-gesture", soundEnabled && !audioUnlocked);
+  soundToggleBtn.textContent = soundEnabled ? "🔊 Voice on" : "🔇 Voice off";
+  const locked = soundEnabled && !audioUnlocked;
+  soundToggleBtn.classList.toggle("needs-gesture", locked);
+  soundToggleBtn.title = locked ? "The browser blocks sound until the page is clicked — click anywhere to start hearing voice cues" : "";
 }
 
 // A cue is an mp3 file name, or { file, say } — `say` is spoken with the
@@ -1880,7 +1886,7 @@ function makeChatLogEntry(e) {
         runBtn.className = "chat-note-run-btn";
         runBtn.textContent = "▶ Run now";
         runBtn.disabled = !awaitingInputActive;
-        runBtn.title = awaitingInputActive ? "" : "The orchestrator isn't waiting for input right now.";
+        runBtn.title = awaitingInputActive ? "" : "Notes are handled when the current task finishes (or right away once nothing is running).";
         runBtn.addEventListener("click", () => {
           inFlightNoteTs.add(e.ts);
           renderChatLog(lastChatLogData);
@@ -2030,16 +2036,17 @@ function renderChatLog(data) {
 // (see ADDRESS_NOTES_SENTINEL in task-builder.js) via the normal /respond
 // channel — recognized and consumed there, never forwarded to the model as
 // if it were a real message.
-// Tracks whether task-builder.js is actually blocked waiting on an answer
-// right now (data.awaitingInput in poll()) — a per-note "▶ Run now" button
-// (see makeChatLogEntry()) only makes sense while that's true, since
-// there's otherwise nothing for it to resolve.
+// Whether task-builder.js is waiting on a question that handles note actions
+// right now (data.awaitingInput.acceptsNotes in poll()) — a per-note "▶ Run
+// now" button (see makeChatLogEntry()) and the "Address now" banner only
+// make sense then. Any other question (a session-limit wait, the
+// verification f/r/s choice, ...) would read them as its own answer.
 let awaitingInputActive = false;
 function setAwaitingInputActive(active) {
   awaitingInputActive = active;
   document.querySelectorAll(".chat-note-run-btn").forEach((btn) => {
     btn.disabled = !active;
-    btn.title = active ? "" : "The orchestrator isn't waiting for input right now.";
+    btn.title = active ? "" : "Notes are handled when the current task finishes (or right away once nothing is running).";
   });
 }
 let lastPendingNotesCount = 0;
@@ -2047,7 +2054,7 @@ function updatePendingNotesBanner(pendingCount) {
   if (typeof pendingCount === "number") lastPendingNotesCount = pendingCount;
   const banner = document.getElementById("pending-notes-banner");
   const respondBox = document.getElementById("respond-box");
-  const show = lastPendingNotesCount > 0 && respondBox.classList.contains("active");
+  const show = lastPendingNotesCount > 0 && respondBox.classList.contains("active") && awaitingInputActive;
   banner.style.display = show ? "" : "none";
   if (show) {
     document.getElementById("pending-notes-text").textContent =
@@ -2954,7 +2961,12 @@ function makeBuildMenu({ menuId, badgeId, listId, icon, plural, logUrl, items })
     const problems = state.backendProblems || [];
     badge.classList.toggle("failed", state.state === "failed" || state.state === "unavailable");
     badge.classList.toggle("warn", problems.length > 0);
-    badge.disabled = state.state === "building" || state.state === "unavailable";
+    badge.disabled = state.state === "building" || state.state === "unavailable" || state.state === "pending";
+    if (state.state === "pending") {
+      badge.textContent = `${icon} ${plural}: not built yet`;
+      badge.title = "Built automatically once the backlog is done";
+      return;
+    }
     if (state.state === "building") {
       badge.textContent = `${icon} Building ${plural}…`;
       badge.title = "";
@@ -3091,8 +3103,11 @@ async function poll() {
     document.getElementById("awaiting-input-banner").classList.toggle("active", !!data.awaitingInput);
     if (data.awaitingInput) {
       respondBox.classList.add("active");
+      // Note actions only where this question actually handles them (see
+      // askUserInput()'s acceptsNotes in task-builder.js) — not at e.g. a
+      // session-limit wait, where any answer just means "continue".
+      setAwaitingInputActive(Boolean(data.awaitingInput.acceptsNotes));
       updatePendingNotesBanner();
-      setAwaitingInputActive(true);
       // expectsText === false is the "press Enter to retry, text is never
       // read" case (see askUserInput() in task-builder.js) — show only the
       // Continue button, no textbox, so it's not implying typing matters.

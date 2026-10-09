@@ -384,6 +384,9 @@ async function main() {
     console.log("Deleted team-members.json (Linear isn't the tracker).")
   }
 
+  // The connection string (password included) lives ONLY in .setup-secrets.json.
+  config.databaseConfigured = Boolean(config.mongoUri)
+  delete config.mongoUri
   writeFileSync(".setup-config.json", JSON.stringify(config, null, 2) + "\n", "utf-8")
   console.log(
     "\nWrote .setup-config.json.\n" +

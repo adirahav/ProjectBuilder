@@ -149,6 +149,11 @@ function submitConfig(config) {
     existing.MONGODB_URI = config.mongoUri
     writeFileSync(secretsPath, JSON.stringify(existing, null, 2) + "\n", "utf-8")
   }
+  // The connection string (password included) lives ONLY in
+  // .setup-secrets.json — confirmed live: it also sat in plain text in
+  // .setup-config.json, which nothing reads it from.
+  config = { ...config, databaseConfigured: Boolean(config.mongoUri) }
+  delete config.mongoUri
   // No native-navigation-layer/designer/team-members.json cleanup here —
   // none of these are copied to root up front anymore, so there's nothing
   // to remove; NEW-PROJECT-SETUP-PROMPT.md's Part 2 simply never writes a

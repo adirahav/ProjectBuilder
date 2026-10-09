@@ -2167,7 +2167,7 @@ function startDashboardServer() {
       // so the dashboard keeps its respond-box open for the whole flow
       // instead of only around a single fixed question.
       const awaitingInput = pendingHumanInput
-        ? { id: pendingHumanInput.id, prompt: pendingHumanInput.prompt, expectsText: pendingHumanInput.expectsText, choices: pendingHumanInput.choices || null, queued: Math.max(0, humanInputQueue.length - 1) }
+        ? { id: pendingHumanInput.id, prompt: pendingHumanInput.prompt, expectsText: pendingHumanInput.expectsText, choices: pendingHumanInput.choices || null, acceptsNotes: Boolean(pendingHumanInput.acceptsNotes), queued: Math.max(0, humanInputQueue.length - 1) }
         : (activeLoginChild
           ? {
               prompt: "Login in progress — if the CLI asks for a code, paste it below and press Send. Otherwise just wait for the browser step to finish. Stuck (closed the browser tab, wrong account, ...)? Press Cancel and try again.",
@@ -3593,6 +3593,15 @@ async function buildAndroidApk() {
     return
   }
 
+  const currentIp = await lanIpAddress()
+  if (ANDROID_APK?.state === "ready" && buildUpToDate(ANDROID_BUILD_STATE, buildFingerprint(currentIp), [resolve(APK_OUTPUT_DIR, `${basename(process.cwd())}-debug.apk`)])) {
+    // Same APKs — but the backend may have changed since, so check it again (cheap).
+    const backendProblems = currentIp ? await checkApkBackendAccess(lanEnvForApk(currentIp)) : []
+    ANDROID_APK = { ...ANDROID_APK, lanIp: currentIp, backendProblems }
+    log("Android APKs are up to date with the code — not rebuilding.")
+    return
+  }
+
   ANDROID_APK = { state: "building" }
   log("Building the Android APK (web build → cap sync → Gradle) — the first build can take several minutes...")
   if (!existsSync("docs")) mkdirSync("docs", { recursive: true })
@@ -3692,6 +3701,7 @@ async function buildAndroidApk() {
     releaseError,
     backendProblems,
   }
+  recordBuild(ANDROID_BUILD_STATE, buildFingerprint(lanIp)) // after the build — it touches generated tracked files itself
   log(`Android APKs ready: ${debugPath}${releaseError ? "" : ` and ${releasePath}`}`)
   appendChatLog({
     ts: new Date().toISOString(),
@@ -3767,8 +3777,8 @@ async function buildIosApp() {
   if (!iosTargeted()) return
   const ts = () => new Date().toISOString()
   if (process.platform !== "darwin") {
-    if (!IOS_APP) {
-      IOS_APP = { state: "unavailable", error: "iOS apps can only be built on a Mac (Xcode runs only on macOS)" }
+    if (!IOS_APP?.notified) { // told once per run (restoreBuildStatus() already set the state)
+      IOS_APP = { state: "unavailable", error: "iOS apps can only be built on a Mac (Xcode runs only on macOS)", notified: true }
       appendChatLog({ ts: ts(), from: "orchestrator", text: "🍎 This project targets iOS, but iOS apps can only be built on a Mac — Xcode runs only on macOS. Everything else (the web app, Android) builds here as usual; run the project on a Mac to get the iOS build.", status: "addressed" })
     }
     return
@@ -3781,6 +3791,11 @@ async function buildIosApp() {
   if (existsSync(join("frontend", "ios", "App", "Podfile")) && spawnSync("pod", ["--version"]).status !== 0) {
     IOS_APP = { state: "failed", error: "this iOS project uses CocoaPods, which isn't installed (brew install cocoapods)" }
     warn(`Can't build the iOS app — ${IOS_APP.error}.`)
+    return
+  }
+
+  if (IOS_APP?.state === "ready" && buildUpToDate(IOS_BUILD_STATE, buildFingerprint(await lanIpAddress()), [IOS_APP.simulatorZip])) {
+    log("iOS build is up to date with the code — not rebuilding.")
     return
   }
 
@@ -3850,6 +3865,7 @@ async function buildIosApp() {
 
   const backendProblems = lanIp ? await checkApkBackendAccess(lanEnv, "capacitor://localhost") : []
   IOS_APP = { state: "ready", builtAt: ts(), lanIp, simulatorZip, testflight, testflightConfigured: Boolean(cfg), backendProblems }
+  recordBuild(IOS_BUILD_STATE, buildFingerprint(lanIp)) // after the build — it edits Info.plist itself
   log(`iOS Simulator build ready: ${simulatorZip}`)
   appendChatLog({
     ts: ts(),
@@ -3867,6 +3883,58 @@ async function buildIosApp() {
     ].join("\n"),
     status: "addressed",
   })
+}
+
+// Skips a native build that would produce exactly what's already on disk:
+// same commit, same uncommitted changes, same LAN address, outputs still
+// there. Confirmed need: stopping and restarting a run whose backlog was
+// already done rebuilt everything (minutes of Gradle) for nothing. Without
+// git there's no reliable "unchanged" signal, so it always rebuilds.
+function buildFingerprint(lanIp) {
+  if (!repoHasCommits()) return null
+  const head = git(["rev-parse", "HEAD"]).stdout.trim()
+  const dirty = git(["status", "--porcelain"]).stdout
+  return createHash("sha1").update(`${head}\n${dirty}\n${lanIp}`).digest("hex")
+}
+function buildUpToDate(stateFile, fingerprint, outputs) {
+  if (!fingerprint || !outputs.every((p) => p && existsSync(p))) return false
+  try { return JSON.parse(readFileSync(stateFile, "utf-8")).fingerprint === fingerprint } catch { return false }
+}
+function recordBuild(stateFile, fingerprint) {
+  if (!fingerprint) return
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(stateFile, JSON.stringify({ fingerprint, builtAt: new Date().toISOString() }, null, 2))
+}
+const ANDROID_BUILD_STATE = `${STATE_DIR}/android-build.json`
+const IOS_BUILD_STATE = `${STATE_DIR}/ios-build.json`
+
+// At startup: what the build menus show before this run builds anything —
+// the APKs / Simulator build an earlier run left in dist/, or "not built
+// yet". Without this, a project targeting Android had no build button at
+// all until the backlog finished, even with APKs from yesterday on disk.
+function restoreBuildStatus() {
+  const name = basename(process.cwd())
+  if (androidTargeted() && !ANDROID_APK) {
+    const debug = resolve(APK_OUTPUT_DIR, `${name}-debug.apk`)
+    const release = resolve(APK_OUTPUT_DIR, `${name}-release.apk`)
+    ANDROID_APK = existsSync(debug)
+      ? {
+          state: "ready",
+          builtAt: statSync(debug).mtime.toISOString(),
+          variants: { debug, release: existsSync(release) ? release : null },
+          releaseError: existsSync(release) ? null : "not built yet",
+          backendProblems: [],
+        }
+      : { state: "pending" }
+  }
+  if (iosTargeted() && !IOS_APP) {
+    const zip = resolve(IOS_OUTPUT_DIR, `${name}-simulator.zip`)
+    IOS_APP = process.platform !== "darwin"
+      ? { state: "unavailable", error: "iOS apps can only be built on a Mac (Xcode runs only on macOS)" }
+      : existsSync(zip)
+        ? { state: "ready", builtAt: statSync(zip).mtime.toISOString(), simulatorZip: zip, testflight: null, backendProblems: [] }
+        : { state: "pending" }
+  }
 }
 
 async function standByUntilNewTask() {
@@ -3892,7 +3960,7 @@ async function standByUntilNewTask() {
       pendingCount
         ? `No tasks left in the backlog. You have ${pendingCount} pending note(s) — run one from the Chat tab, address them all, or type a new request.`
         : "No tasks left in the backlog. Type a request for the orchestrator (a bug, a change, a new feature) whenever you like.",
-      { choices: pendingCount ? [{ label: "Address all notes", value: ADDRESS_NOTES_SENTINEL }] : null },
+      { choices: pendingCount ? [{ label: "Address all notes", value: ADDRESS_NOTES_SENTINEL }] : null, acceptsNotes: true },
     )).trim()
     if (!answer) continue
 
@@ -4094,6 +4162,7 @@ async function main() {
   if (iosTargeted() && process.platform !== "darwin") {
     warn("This project targets iOS, but iOS apps can only be built on a Mac — the iOS build is skipped on this computer.")
   }
+  restoreBuildStatus()
   acquireLock()
   await checkLlmAccount()
   ensureFrontendDevServerRunning().catch(() => {}) // fire-and-forget — must never block the loop
@@ -4183,14 +4252,24 @@ async function main() {
       emitEvent("attention-needed", "orchestrator", `You have ${pendingCount} pending note(s) for the orchestrator.`)
       const choice = await askUserInput(
         `You have ${pendingCount} pending note(s) waiting for the orchestrator, before starting "${task.title}". Address them now?`,
-        { choices: [{ label: "Address now", value: "y" }, { label: "Continue with next task", value: "n" }] }
+        { choices: [{ label: "Address now", value: "y" }, { label: "Continue with next task", value: "n" }], acceptsNotes: true }
       )
-      if (choice.trim().toLowerCase().startsWith("y")) {
+      const picked = choice.trim()
+      const contextBlock = `About to start the next task: "${task.title}" (not yet begun — this note is being handled first, before that task's own agents run).`
+      // The banner's "Address now" (sentinel) means the same as this question's own "y".
+      if (picked === ADDRESS_NOTES_SENTINEL || picked.toLowerCase().startsWith("y")) {
         const pendingNotes = takePendingNotes()
         if (pendingNotes) {
-          const contextBlock = `About to start the next task: "${task.title}" (not yet begun — this note is being handled first, before that task's own agents run).`
           const result = await runNoteAddressingTurn(pendingNotes, contextBlock, null)
           if (result.handled) markChatLogAddressed(result.reply)
+        }
+      } else if (picked.startsWith(ADDRESS_SINGLE_NOTE_PREFIX)) {
+        // A single note's own "▶ Run now" — just that one; the rest stay queued.
+        const line = picked.slice(ADDRESS_SINGLE_NOTE_PREFIX.length)
+        const noteText = takeSingleNoteLine(line)
+        if (noteText) {
+          const result = await runNoteAddressingTurn(noteText, contextBlock, null, line)
+          if (result.handled) markSingleChatLogAddressed(noteText, result.reply)
         }
       }
       emitEvent("picking-next-task", null, task.title)
@@ -6755,7 +6834,8 @@ async function waitForApprovalWithChat({ task, tickets, planPath }) {
 
   while (true) {
     const answer = await askUserInput("orchestrator> ", {
-      choices: [{ label: "✅ APPROVED", value: "APPROVED" }]
+      choices: [{ label: "✅ APPROVED", value: "APPROVED" }],
+      acceptsNotes: true, // handles ADDRESS_NOTES_SENTINEL / ADDRESS_SINGLE_NOTE_PREFIX below
     })
     if (answer.trim().toUpperCase() === "APPROVED") return
     // A dedicated, explicit dashboard button (see agent-dashboard.html's
@@ -7189,9 +7269,14 @@ let CLAUDE_ACCOUNT_EMAIL = null
 const humanInputQueue = []
 let humanInputSeq = 0 // lets the dashboard tell two identically-worded prompts apart
 
-function askUserInput(prompt, { expectsText = true, choices = null } = {}) {
+// `acceptsNotes`: this question also handles the Chat tab's note actions
+// ("Address now" / "Run now") — only the feature-done gate, the between-tasks
+// note question and standby do. The dashboard offers those actions only then;
+// confirmed live: offered at a session-limit wait, "Address now" just retried
+// the agent (any answer there means "continue"), and the note stayed pending.
+function askUserInput(prompt, { expectsText = true, choices = null, acceptsNotes = false } = {}) {
   return new Promise((resolve) => {
-    humanInputQueue.push({ prompt, expectsText, choices, resolve })
+    humanInputQueue.push({ prompt, expectsText, choices, acceptsNotes, resolve })
     if (humanInputQueue.length === 1) {
       startNextHumanInput()
     } else {
@@ -7225,7 +7310,7 @@ function startNextHumanInput() {
     // prompt opens its own readline on it.
     setImmediate(startNextHumanInput)
   }
-  pendingHumanInput = { id: ++humanInputSeq, prompt: item.prompt, expectsText: item.expectsText, choices: item.choices, respond: settle }
+  pendingHumanInput = { id: ++humanInputSeq, prompt: item.prompt, expectsText: item.expectsText, choices: item.choices, acceptsNotes: item.acceptsNotes, respond: settle }
   const queuedNote = humanInputQueue.length > 1 ? `[${humanInputQueue.length - 1} more question(s) waiting after this one] ` : ""
   rl.question(queuedNote + item.prompt, settle)
   process.stdout.write("\x1b[91m")

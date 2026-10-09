@@ -39,11 +39,22 @@ $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 
+# Our whole stdin (the agent's prompt) is read BEFORE the child starts, and
+# written the moment it exists. `claude --print` waits only 3 seconds for
+# stdin before failing with "Input must be provided either through stdin or
+# as a prompt argument" — confirmed live: with QA and Security starting in
+# parallel on a loaded machine, relaying stdin only after Start() took longer
+# than that. Reading it first can't hang: the caller (task-builder.js's
+# spawnLlm) always closes our stdin right after writing the prompt.
+$inStream = [Console]::OpenStandardInput()
+$inBuffer = New-Object System.IO.MemoryStream
+$inStream.CopyTo($inBuffer)
+$inBytes = $inBuffer.ToArray()
+
 $proc = New-Object System.Diagnostics.Process
 $proc.StartInfo = $psi
 [void]$proc.Start()
 
-$inStream = [Console]::OpenStandardInput()
 $outStream = [Console]::OpenStandardOutput()
 $errStream = [Console]::OpenStandardError()
 
@@ -55,11 +66,11 @@ $stderrCopyTask = $proc.StandardError.BaseStream.CopyToAsync($errStream)
 # thread-pool thread, unlike an [Action]{...} scriptblock does, which is
 # what the first version of this script got wrong (confirmed live:
 # "There is no Runspace available to run scripts in this thread").
-# Stdin is written synchronously, on this (runspace-having) thread, before
-# touching output — our own stdin payload (a prompt/context string) is well
-# within typical OS pipe buffer sizes, so this never blocks waiting on the
-# child to drain it while output relay is stalled behind it.
-$inStream.CopyTo($proc.StandardInput.BaseStream)
+# Stdin is written right after the relays start, synchronously, on this
+# (runspace-having) thread. Starting the output relays first means the child
+# can never stall on a full stdout pipe while we're still writing its stdin.
+$proc.StandardInput.BaseStream.Write($inBytes, 0, $inBytes.Length)
+$proc.StandardInput.BaseStream.Flush()
 $proc.StandardInput.Close()
 
 $proc.WaitForExit()

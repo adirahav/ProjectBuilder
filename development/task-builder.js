@@ -5846,7 +5846,12 @@ function isAuthError(text) {
 
 // Only consulted on a run that already failed (see recordFailure) — never
 // on a completed run whose content merely mentions these words.
-const TRANSIENT_API_ERROR_PATTERN = /API Error|stream idle timeout|partial response received|overloaded_error|\b(?:status|error|code)[:\s]+5(?:00|02|03|04|29)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|connection error|request timed out/i
+// "Input must be provided…" / "no stdin data received": the CLI gave up
+// waiting for the prompt on stdin — a timing glitch on a loaded machine
+// (see hidden-console-launcher.ps1), not something the human can fix, so it
+// is retried automatically instead of stopping the run with "fix what it
+// points at, then press Enter" (confirmed live).
+const TRANSIENT_API_ERROR_PATTERN = /API Error|stream idle timeout|partial response received|overloaded_error|\b(?:status|error|code)[:\s]+5(?:00|02|03|04|29)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|connection error|request timed out|Input must be provided|no stdin data received/i
 function isTransientApiError(text) {
   return Boolean(text) && TRANSIENT_API_ERROR_PATTERN.test(text)
 }

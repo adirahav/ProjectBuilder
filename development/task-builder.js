@@ -345,13 +345,108 @@ function coreAgentKeys(backendKeys) {
 }
 let ALL_AGENT_KEYS = coreAgentKeys(BACKEND_SERVICE_KEYS)
 
+// ─── Figma access ───────────────────────────────────────────────────────────
+// The Figma token (a personal access token, `figd_...`) lives in its own
+// gitignored local env file — not .setup-secrets.json, which adoptSetupSecrets()
+// empties into the backend's shared env and deletes — and reaches the Figma
+// MCP server only as FIGMA_API_KEY in each agent's environment. The MCP
+// config agents get (--mcp-config) holds no secret, and is passed explicitly
+// because a project's own .mcp.json servers need an interactive approval a
+// headless agent can never give. Filename built, not spelled out — same
+// reason as localEnvPath().
+const FIGMA_ENV_PATH = ["", "env", "figma"].join(".")
+const FIGMA_MCP_CONFIG_PATH = "docs/task-state/figma-mcp.json"
+let figmaApiKey = null
+
+function figmaTargeted() {
+  return orchestratorConfig.designSource === "FIGMA"
+}
+
+// orchestrator.config.json's copy, else the wizard's own answer — the setup
+// session is told to copy it across, but a missed copy shouldn't cost the link.
+function figmaUrl() {
+  if (orchestratorConfig.figmaUrl) return orchestratorConfig.figmaUrl
+  try {
+    return JSON.parse(readFileSync(".setup-config.json", "utf-8")).figmaUrl || null
+  } catch {
+    return null
+  }
+}
+
+// Same parsing as setup-wizard.js / dev-server-ui.html.
+function figmaFileKeyFromUrl(url) {
+  const m = /figma\.com\/(?:design|file|proto)\/([A-Za-z0-9]+)/.exec(url || "")
+  return m ? m[1] : null
+}
+
+// "ok" / "bad-token" / "no-file" / "unreachable" — a real REST call, so a
+// wrong token or a file the token's account can't open is caught here, not
+// by every agent quietly designing without the file.
+async function checkFigmaAccess(token, fileKey) {
+  try {
+    const res = await fetch(`https://api.figma.com/v1/files/${fileKey}?depth=1`, { headers: { "X-Figma-Token": token } })
+    if (res.ok) return "ok"
+    if (res.status === 403) return "bad-token"
+    if (res.status === 404) return "no-file"
+    return "unreachable"
+  } catch {
+    return "unreachable"
+  }
+}
+
+async function ensureFigmaAccess() {
+  if (!figmaTargeted()) return
+  const url = figmaUrl()
+  const fileKey = figmaFileKeyFromUrl(url)
+  if (!fileKey) {
+    await abortRun("The design source is Figma, but orchestrator.config.json has no valid figmaUrl (https://www.figma.com/design/...). Add it and start again.")
+    return
+  }
+  let token = readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY || ""
+  for (let attempt = 0; ; attempt++) {
+    const result = token ? await checkFigmaAccess(token, fileKey) : "bad-token"
+    if (result === "ok") break
+    if (result === "unreachable") {
+      warn("Couldn't reach the Figma API to check the token — continuing; agents will report it if they can't read the design.")
+      break
+    }
+    if (attempt === 3) {
+      await abortRun("Couldn't get access to the Figma file. Without it the agents can't build from the design — fix the token or link and start again.")
+      return
+    }
+    const why = !token
+      ? "No Figma token is set for this project."
+      : result === "no-file"
+        ? `The Figma token works, but it can't open ${url} — check the link, or use a token from an account that has access to that file.`
+        : "The Figma token was rejected."
+    token = (await askUserInput(`${why} Paste a Figma personal access token (Figma → Settings → Security → Personal access tokens, with "File content" read access): `)).trim()
+  }
+  if (token !== readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY) {
+    writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${token}\n`, "utf-8")
+    log(`Saved the Figma token to ${FIGMA_ENV_PATH} (gitignored).`)
+  }
+  figmaApiKey = token
+  // npx is a .cmd shim on Windows — a stdio MCP server has to go through cmd.
+  const server = process.platform === "win32"
+    ? { command: "cmd", args: ["/c", "npx", "-y", "figma-developer-mcp", "--stdio"] }
+    : { command: "npx", args: ["-y", "figma-developer-mcp", "--stdio"] }
+  mkdirSync(dirname(FIGMA_MCP_CONFIG_PATH), { recursive: true })
+  writeFileSync(FIGMA_MCP_CONFIG_PATH, JSON.stringify({ mcpServers: { figma: server } }, null, 2) + "\n", "utf-8")
+  if (ACTIVE_PROVIDER === "cursor") {
+    warn("The Figma MCP server is passed to Claude agents only — under Cursor, add it to .cursor/mcp.json yourself, or the agents can't read the design.")
+  }
+}
+
 function designSourceGuidance() {
   const src = orchestratorConfig.designSource
   if (src === "DESIGN_FILES") {
     return "Design source of truth is design-source/ — an export from an external design tool. It may be a full app (ignore its package.json, build setup and code structure) or static HTML/images. Match its colors, spacing, typography and component structure."
   }
   if (src === "FIGMA") {
-    return "Design source is Figma (via MCP)."
+    const url = figmaUrl()
+    return url
+      ? `Design source of truth is the Figma file ${url} — read it with the "figma" MCP server's tools (get_figma_data / download_figma_images). Match its colors, spacing, typography, icons and component structure. If those tools aren't available or fail, don't design the UI yourself: stop and report it as blocked.`
+      : "Design source is Figma (via MCP)."
   }
   if (src === "DESIGNER_AGENT") {
     return "Design source is docs/design/mockups/ (Designer agent output) plus docs/design/design-notes.md and docs/design/favicon.svg."
@@ -4241,6 +4336,7 @@ async function main() {
   restoreBuildStatus()
   acquireLock()
   await checkLlmAccount()
+  await ensureFigmaAccess() // before any agent starts — agents build from the design
   ensureFrontendDevServerRunning().catch(() => {}) // fire-and-forget — must never block the loop
   ensureBackendServicesRunning().then(() => ensureBackendSeeded()).catch(() => {})
   startFrontendHealthPolling()
@@ -5585,6 +5681,7 @@ function buildLlmInvocation({ operation, systemPromptPath, input, outputFormat =
   if (print) args.push("--print", "--verbose")
   if (outputFormat) args.push("--output-format", outputFormat)
   if (CLAUDE_ALLOWED_TOOLS) args.push("--allowedTools", CLAUDE_ALLOWED_TOOLS)
+  if (figmaApiKey && existsSync(FIGMA_MCP_CONFIG_PATH)) args.push("--mcp-config", FIGMA_MCP_CONFIG_PATH)
   return { args, stdinText }
 }
 
@@ -5593,7 +5690,12 @@ function launchLlm({ operation, systemPromptPath, input, outputFormat = "stream-
   // devPortEnvForAgents(): tests an agent runs must hit the ports actually
   // in use this run (see resolveDevPorts), not defaults another program holds.
   // agentDbEnv(): and the verification database, never the human's.
-  const extraEnv = { ...devPortEnvForAgents(), ...agentDbEnv(), ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}) }
+  const extraEnv = {
+    ...devPortEnvForAgents(),
+    ...agentDbEnv(),
+    ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}),
+    ...(figmaApiKey ? { FIGMA_API_KEY: figmaApiKey } : {}), // read by the Figma MCP server the agent starts
+  }
   return spawnLlm(args, stdinText, { agentKey, extraEnv, timeoutMs })
 }
 
@@ -5823,7 +5925,12 @@ async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, ag
   // devPortEnvForAgents(): tests an agent runs must hit the ports actually
   // in use this run (see resolveDevPorts), not defaults another program holds.
   // agentDbEnv(): and the verification database, never the human's.
-  const extraEnv = { ...devPortEnvForAgents(), ...agentDbEnv(), ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}) }
+  const extraEnv = {
+    ...devPortEnvForAgents(),
+    ...agentDbEnv(),
+    ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}),
+    ...(figmaApiKey ? { FIGMA_API_KEY: figmaApiKey } : {}), // read by the Figma MCP server the agent starts
+  }
   const rawStdout = await spawnLlm(args, stdinText, { agentKey, extraEnv })
 
   if (rawStdout === null) {

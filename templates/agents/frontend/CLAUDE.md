@@ -5,7 +5,7 @@ TEMPLATE — fill during project setup. Placeholders:
   {{PROJECT_NAME}}, {{DESIGN_SOURCE}} — design reference, one of four shapes (Part 1 Q9):
     - `design-source/` — design files the user uploaded (an export from any tool; may be a full app — take only the visual design, never its package.json/build setup) — Read path is `{{DESIGN_SOURCE}}/**`
     - `docs/design/mockups/` — the Designer agent's own output (see `agents/designer/CLAUDE.md`); functionally identical to the case above, still just a filesystem folder, but also read `docs/design/design-notes.md` (the Designer agent's written-out color/type/spacing system) and `docs/design/favicon.svg` alongside the mockup files themselves
-    - "Figma (via MCP)" — no filesystem Read path; the agent uses its Figma MCP tool instead (confirm `.mcp.json` has a `figma` server entry)
+    - "Figma (via MCP)" — no filesystem Read path; the agent reads the file with the `figma` MCP server's tools, which task-builder.js connects for every agent run (the file's URL comes in the task prompt); if those tools are missing or fail, the agent reports BLOCKED instead of designing the UI itself
     - unset — no design source exists; delete every {{DESIGN_SOURCE}} reference below (Role, Allowed Paths' Read line, Step 1) instead of filling them, and note in Step 1 that the agent designs the UI itself per `.rule/style-rules.md` and the `css-layer`/`ui-component-layer` skills
   {{STACK}} — frontend stack/libraries
   {{IS_NATIVE}} — whether this app also ships as native (Capacitor/RN); omit native-specific lines if not

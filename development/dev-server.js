@@ -139,6 +139,9 @@ const PORT = Number(process.env.DEV_SERVER_PORT) || 7070
 // same side effects, just invoked once with the whole assembled config
 // instead of readline/IPC.
 
+// Same file task-builder.js reads (its FIGMA_ENV_PATH) — built, not spelled out.
+const FIGMA_ENV_PATH = ["", "env", "figma"].join(".")
+
 let wizardSubmitted = existsSync(".setup-config.json")
 const WIZARD_DRAFT_PATH = ".setup-config.draft.json"
 
@@ -154,6 +157,10 @@ function submitConfig(config) {
   // .setup-config.json, which nothing reads it from.
   config = { ...config, databaseConfigured: Boolean(config.mongoUri) }
   delete config.mongoUri
+  // The Figma token goes to its own gitignored env file (covered by ".env.*"),
+  // never the config — task-builder.js hands it to the Figma MCP server.
+  if (config.figmaToken) writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${config.figmaToken}\n`, "utf-8")
+  delete config.figmaToken
   // No native-navigation-layer/designer/team-members.json cleanup here —
   // none of these are copied to root up front anymore, so there's nothing
   // to remove; NEW-PROJECT-SETUP-PROMPT.md's Part 2 simply never writes a

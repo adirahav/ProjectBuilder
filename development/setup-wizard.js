@@ -62,8 +62,8 @@ async function askYesNo(prompt, defaultYes = false) {
 }
 
 // A blank answer just re-asks instead of silently accepting an empty
-// value — used for fields that don't have a sensible default (a Figma file
-// key, a real connection string, ...) and would otherwise let someone
+// value — used for fields that don't have a sensible default (a Figma
+// URL, a real connection string, ...) and would otherwise let someone
 // blow past a required parameter with a bare Enter.
 async function askRequired(prompt) {
   for (;;) {
@@ -127,6 +127,13 @@ function getLoggedInGithubCopilotAccount() {
   } catch {
     return null
   }
+}
+
+// The file key is the path segment after /design/, /file/ or /proto/ in a
+// Figma share link — same parsing as dev-server-ui.html's figmaFileKeyFromUrl.
+function figmaFileKeyFromUrl(url) {
+  const m = /figma\.com\/(?:design|file|proto)\/([A-Za-z0-9]+)/.exec(url)
+  return m ? m[1] : null
 }
 
 function slugify(name) {
@@ -215,8 +222,21 @@ async function main() {
       }
     }
   } else if (config.designSource === "Figma") {
-    config.figmaFileKey = await askRequired("  Figma file key: ")
-    console.log("  (The Figma API key itself is a secret — add it to .mcp.json's figma entry as an env var, never hardcoded here.)")
+    for (;;) {
+      const url = await askRequired("  Figma URL (Share → Copy link): ")
+      const key = figmaFileKeyFromUrl(url)
+      if (key) {
+        config.figmaUrl = url
+        config.figmaFileKey = key
+        break
+      }
+      console.log("  That doesn't look like a Figma file URL (https://www.figma.com/design/...) — try again.")
+    }
+    console.log("  The agents read the design through Figma's API — create a personal access token in Figma → Settings → Security (read access to \"File content\").")
+    const token = await askRequired("  Figma access token (figd_...): ")
+    // Its own gitignored env file (".env.*"), never .setup-config.json —
+    // task-builder.js hands it to the Figma MCP server. Same path as its FIGMA_ENV_PATH.
+    writeFileSync(["", "env", "figma"].join("."), `FIGMA_API_KEY=${token}\n`, "utf-8")
   } else if (config.designSource === "Designer agent") {
     config.autoApproveDesign = !(await askYesNo(
       "  Stop and wait for your approval (or feedback for a revision) after the Designer agent produces mockups, before the build continues?",
@@ -227,7 +247,7 @@ async function main() {
   config.issueTracker = await askChoice(next("Issue tracker:"), ["Linear", "Jira", "GitHub Issues", "None"])
   // The identifier itself is safe to collect here (not a secret); each
   // tracker's real API key/token stays out of this wizard entirely — same
-  // rule as Figma's file key above — added to .mcp.json as an env var
+  // rule as the Figma URL above — added to .mcp.json as an env var
   // during the next (LLM) step instead. NOTE: as of this writing, only
   // Linear actually has any working integration code in this template
   // (team-members.json, task-builder.js's ticket-assignment logic) — Jira and

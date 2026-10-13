@@ -533,7 +533,12 @@ function validateStep(step) {
   if (step === 6) {
     const source = form.designSource.value
     if (source === "Design files" && !designFilesCount) return "Upload the design ZIP first."
-    if (source === "Figma" && !document.getElementById("cfg-figmaKey")?.value.trim()) return "Figma file key can't be blank."
+    if (source === "Figma") {
+      const url = document.getElementById("cfg-figmaUrl")?.value.trim()
+      if (!url) return "Figma URL can't be blank."
+      if (!figmaFileKeyFromUrl(url)) return "That doesn't look like a Figma file URL (https://www.figma.com/design/...)."
+      if (!document.getElementById("cfg-figmaToken")?.value.trim()) return "Figma access token can't be blank."
+    }
   }
   if (step === 7) {
     const tracker = form.issueTracker.value
@@ -560,6 +565,13 @@ function refreshContinueState() {
   document.getElementById("config-continue-btn").disabled = currentConfigStep < TOTAL_CONFIG_QUESTIONS || !!validateAllRequiredSteps()
 }
 
+// The file key is the path segment after /design/, /file/ or /proto/ in a
+// Figma share link — same parsing as setup-wizard.js's figmaFileKeyFromUrl.
+function figmaFileKeyFromUrl(url) {
+  const m = /figma\.com\/(?:design|file|proto)\/([A-Za-z0-9]+)/.exec(url)
+  return m ? m[1] : null
+}
+
 function renderDesignFollowup() {
   const source = form.designSource.value
   const box = document.getElementById("design-source-followup")
@@ -570,7 +582,10 @@ function renderDesignFollowup() {
     document.getElementById("cfg-designZip").addEventListener("change", (e) => uploadDesignZip(e.target.files[0]))
     showDesignStatus()
   } else if (source === "Figma") {
-    box.innerHTML = `<label>Figma file key</label><input type="text" id="cfg-figmaKey" class="text-input">`
+    box.innerHTML = `<div class="config-note">Paste the link to your Figma design file (Share → Copy link).</div>
+      <label>Figma URL</label><input type="text" id="cfg-figmaUrl" class="text-input" placeholder="https://www.figma.com/design/...">
+      <div class="config-note">The agents read the design through Figma's API. Create a personal access token in Figma → Settings → Security → Personal access tokens (read access to "File content"). It's saved only in a gitignored file in your project.</div>
+      <label>Figma access token</label><input type="password" id="cfg-figmaToken" class="text-input" placeholder="figd_..." autocomplete="off">`
   } else if (source === "Designer agent") {
     box.innerHTML = `<label class="radio-option" style="padding-left:0"><input type="checkbox" id="cfg-autoApproveDesign"> Don't stop for my approval after mockups are generated</label>`
   } else {
@@ -715,7 +730,7 @@ async function initWizard() {
 function collectDraftFields() {
   const fields = {}
   for (const [k, v] of new FormData(form).entries()) fields[k] = v
-  ;["cfg-projectName", "cfg-figmaKey", "cfg-linearTeamId", "cfg-jiraProjectKey", "cfg-githubRepo"].forEach((id) => {
+  ;["cfg-projectName", "cfg-figmaUrl", "cfg-linearTeamId", "cfg-jiraProjectKey", "cfg-githubRepo"].forEach((id) => {
     const el = document.getElementById(id)
     if (el) fields[id] = el.value
   })
@@ -765,7 +780,7 @@ document.querySelectorAll('input[name="issueTracker"]').forEach((el) => el.addEv
 document.querySelectorAll('input[name="mongoChoice"]').forEach((el) => el.addEventListener("change", renderMongoFollowup))
 document.querySelectorAll('input[name="hasExternalApis"]').forEach((el) => el.addEventListener("change", renderExternalApisFollowup))
 
-// Saves free-text fields (project name, Figma key, connection string, ...)
+// Saves free-text fields (project name, Figma URL, connection string, ...)
 // as you type too, not just on "Next" — otherwise typing something on the
 // currently-open question and refreshing before clicking Next loses it,
 // even though every earlier answered question already survives.
@@ -815,7 +830,11 @@ function buildConfigFromForm() {
     autoMergeTasks: branchStrategy === "perTask" && !!document.getElementById("cfg-autoMerge")?.checked,
     externalApis,
   }
-  if (designSource === "Figma") config.figmaFileKey = document.getElementById("cfg-figmaKey")?.value.trim()
+  if (designSource === "Figma") {
+    config.figmaUrl = document.getElementById("cfg-figmaUrl")?.value.trim()
+    config.figmaFileKey = figmaFileKeyFromUrl(config.figmaUrl)
+    config.figmaToken = document.getElementById("cfg-figmaToken")?.value.trim() // a secret — dev-server.js moves it out of the config
+  }
   if (designSource === "Designer agent") config.autoApproveDesign = !document.getElementById("cfg-autoApproveDesign")?.checked
 
   if (issueTracker === "Linear") config.linearTeamId = document.getElementById("cfg-linearTeamId")?.value.trim()

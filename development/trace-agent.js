@@ -61,7 +61,7 @@ async function main() {
   }
 
   const args = [
-    "--model", "claude-opus-5",
+    "--model", "claude-opus-5-5",
     "--permission-mode", CLAUDE_PERMISSION_MODE,
     "--add-dir", process.cwd(),
     "--system-prompt", SYSTEM_PROMPT,

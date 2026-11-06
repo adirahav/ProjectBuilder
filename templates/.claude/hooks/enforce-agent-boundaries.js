@@ -12,6 +12,9 @@
 //     backend/ folder for a monolith, or one prefix per microservice directory
 //     (e.g. 'backend/user-management-service/') if multiple services exist,
 //     so a backend agent scoped to one service can't write into another's.
+//     Each service's entry also gets its own contract as an exact file,
+//     'docs/api-contract/api-contract.<service>.yaml' — never the whole
+//     docs/api-contract/ folder.
 // Ask the user: "What are the final agent roles and their exact write-scoped directories?"
 // Delete this comment block once confirmed.
 
@@ -19,6 +22,9 @@ import path from 'node:path'
 
 const ALLOWED_WRITE_PREFIXES = {
   orchestrator:          ['.plan/'],
+  // The orchestrator's docs fixes in a verification fix round — the only
+  // writer of these files, which no implementing agent may touch.
+  docs:                  ['.doc/', '.rule/', 'AGENTS.md', 'docs/agent-reports/'],
   // Only present if Part 1 Q9's design source is "Designer agent" — drop
   // this entry (and delete agents/designer/) otherwise, per that file's own
   // TEMPLATE comment block.
@@ -27,7 +33,9 @@ const ALLOWED_WRITE_PREFIXES = {
   // .rule/ui-rules.md → UI Text) — an exact file, not a folder prefix.
   frontend:              ['frontend/', 'docs/api-contract/', 'docs/agent-reports/', 'backend/phrases-service/api/data/phrases.json'],
   // docs/data-model.md: the schema diagram backend keeps in sync (agents/backend/CLAUDE.md Step 3).
-  backend:               ['backend/', 'docs/agent-reports/', 'docs/data-model.md'],
+  // docs/api-behavior/: what each endpoint does beyond its contract (Step 4b).
+  // docs/api-contract/: per service, only its own contract file (see above).
+  backend:               ['backend/', 'docs/agent-reports/', 'docs/data-model.md', 'docs/api-behavior/', 'docs/api-contract/'],
   // tests/e2e/ holds QA's live smoke check (agents/qa/CLAUDE.md Step 6b).
   qa:                    ['tests/e2e/', 'docs/agent-reports/'],
   security:              ['docs/tests/security/', 'docs/agent-reports/'],
@@ -54,12 +62,14 @@ process.stdin.on('end', () => {
     process.exit(0)
   }
 
-  // tool_input.file_path is absolute (Claude resolves it against its cwd,
-  // which task-builder.js sets to the repo root before spawning). Resolve it
-  // relative to the repo root before comparing against the relative
-  // ALLOWED_WRITE_PREFIXES below — comparing an absolute path against a
-  // relative prefix like "frontend/" via startsWith() never matches.
-  const filePath = path.relative(process.cwd(), rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
+  // tool_input.file_path is absolute. Resolve it relative to the repo root
+  // before comparing against the relative ALLOWED_WRITE_PREFIXES below —
+  // comparing an absolute path against a relative prefix like "frontend/"
+  // via startsWith() never matches. The root is CLAUDE_PROJECT_DIR, not
+  // process.cwd(): the hook runs in the agent's current directory, which is
+  // wherever its last `cd` left it (e.g. backend/user-service/).
+  const repoRoot = process.env.CLAUDE_PROJECT_DIR || process.cwd()
+  const filePath = path.relative(repoRoot, rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
 
   const isAllowed = allowedPrefixes.some(prefix => filePath.startsWith(prefix))
   if (!isAllowed) {

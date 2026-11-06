@@ -29,6 +29,13 @@ function pidsOnPort(port) {
       const match = line.trim().match(/(\d+)\s*$/)
       if (match) pids.add(match[1])
     }
+    if (pids.size === 0) {
+      // Some Windows builds leave listeners out of netstat (see
+      // windowsListenerPidFallback in task-builder.js): the row with no remote end.
+      const script = `Get-NetTCPConnection -LocalPort ${port} -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq 0 -and ($_.RemoteAddress -eq '0.0.0.0' -or $_.RemoteAddress -eq '::') } | Select-Object -ExpandProperty OwningProcess`
+      const ps = execSync(`powershell -NoProfile -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`, { encoding: "utf-8" })
+      for (const pid of ps.split(/\r?\n/).map((s) => s.trim()).filter((s) => Number(s) > 0)) pids.add(pid)
+    }
     return [...pids]
   } catch {
     return []

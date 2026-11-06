@@ -69,6 +69,7 @@ Every project has a `phrases-service` holding all user-facing text, even a singl
 ```
 - `key` — String, required, unique, indexed. Format per `.rule/naming-rules.md` → Phrase Keys.
 - `value` — Map of String: ISO 639-1 language code → text. A single-language project still uses the map, with one entry.
+- Collection name `phrase` — singular like every other collection, not one of the exceptions below: `model('Phrase', phraseSchema, 'phrase')`, never `phrases`.
 - **Exceptions to this file's general rules, on purpose:** no `uuid` (clients never see a phrase's identity — only its `key`, which is already unique and stable), no `createdAt`, and no soft delete (a phrase that's no longer used is simply deleted).
 - **API:** `GET /api/phrases?lang=<code>` → `{ phrases: { [key]: string } }` with each phrase's text in that language, falling back to the project's primary language when a phrase has no translation for it. The gateway lets this one route through **without** JWT verification — it's needed before login.
 - **Seeding:** `backend/phrases-service/api/data/phrases.json` (`{ "<key>": { "<lang>": "<text>" } }`) is loaded on every service start, inserting only keys that don't exist yet (`updateOne({ key }, { $setOnInsert: { key, value } }, { upsert: true })`). The DB is the source of truth: a text edited in the DB is never overwritten by the file. Changing an existing phrase's text or adding a language to it means a DB update (a migration script, per Migration Rules below), not an edit to the file.

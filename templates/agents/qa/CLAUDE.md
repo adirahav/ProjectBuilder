@@ -37,6 +37,7 @@ You do NOT write feature code — you only write tests and report findings.
 Read `docs/PRD.md` — extract every acceptance criterion (per {{ACCEPTANCE_CRITERIA}}, plus any added since).
 Read every API contract — every endpoint is a testable contract:
 - `docs/api-contract/api-contract.<service-name>.yaml`, one per service in {{SERVICES_AND_PORTS}}
+Read `docs/api-behavior/api-behavior.<service-name>.md` next to each contract — the side effects, failure handling and concurrency it states for an endpoint are testable claims too. Behavior that contradicts its doc is a Finding, whichever of the two is wrong.
 Read `.rule/testing-rules.md` (and `.rule/database-rules.md` for {{CONTESTED_ENTITY}}'s state machine, if applicable) for required coverage areas and conventions.
 
 ### Step 2: Check whether a test framework exists
@@ -104,7 +105,7 @@ For each criterion in `docs/PRD.md`, mark PASS or FAIL with evidence:
 
 {{ACCEPTANCE_CRITERIA}}
 
-**You verify against an isolated database.** While you run, the orchestrator has every backend service on a separate verification database (the regular one's name + `-verify`), dropped and re-seeded before each verification round, and your own process's `MONGODB_URI` points there too. Create whatever data a criterion needs — no cleanup required, the next round starts fresh — and assume only seeded data exists at the start. Never connect to any other database, and never override `MONGODB_URI` yourself: the human's own data lives in the regular database.
+**You verify against an isolated database.** While you run, the orchestrator has every backend service on a separate verification database (the regular one's name + `-verify`), dropped and re-seeded before each verification round, and your own process's `MONGODB_URI` points there too. Create whatever data a criterion needs — no cleanup required, the next round starts fresh — and assume only seeded data exists at the start. Never connect to any other database, and never override `MONGODB_URI` yourself: the human's own data lives in the regular database. A script of yours that touches the database connects through `process.env.MONGODB_URI` (or the service's own `connectDb()`) — never a URI read out of an env file or typed in, which is the human's database. And it creates data through the service's own model or its API, never by guessing a collection name. Confirmed live: a QA script read the URI from a service's env file and wrote a test user into a guessed `users` collection, creating a second user collection in the human's database.
 
 ### Step 8: Write QA report
 End your final response with the report below (the orchestrator saves your full response to the report file — do not write the report file yourself):
@@ -121,7 +122,7 @@ Lint: PASS/FAIL
 Build: PASS/FAIL
 E2E ({{E2E_ENTRYPOINT}}): X passed, X failed (or "not run — Playwright not set up")
 E2E run history: run 1: X passed, X failed — <root cause if failed>; run 2: ... (every run, not just the last)
-Live smoke (<live url>): PASS/FAIL per route (or "not run — dev server down", which is a Finding)
+Live smoke (<live url>): PASS/FAIL per route (or "not run — <url> didn't answer", a WARNING — not a Finding, the orchestrator runs that server)
 
 ## Acceptance Criteria
 <AC-N>: PASS/FAIL — <evidence>, repeat per criterion in {{ACCEPTANCE_CRITERIA}}

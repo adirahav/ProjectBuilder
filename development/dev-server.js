@@ -26,6 +26,7 @@ import { createInterface } from "readline"
 import { dirname, join, relative, resolve as resolvePath } from "path"
 import { fileURLToPath } from "url"
 import { designSourceFileCount, importDesignSource } from "./design-import.js"
+import { checkFigmaToken } from "./figma-cache.js"
 
 // __dirname_ is this package's own development/ folder (engine files: UI,
 // prompt, task-builder.js, dashboard assets); __projectRoot is the project
@@ -145,17 +146,55 @@ const FIGMA_ENV_PATH = ["", "env", "figma"].join(".")
 let wizardSubmitted = existsSync(".setup-config.json")
 const WIZARD_DRAFT_PATH = ".setup-config.draft.json"
 
-function submitConfig(config) {
-  if (config.mongoUri) {
-    const secretsPath = ".setup-secrets.json"
-    const existing = existsSync(secretsPath) ? JSON.parse(readFileSync(secretsPath, "utf-8")) : {}
-    existing.MONGODB_URI = config.mongoUri
-    writeFileSync(secretsPath, JSON.stringify(existing, null, 2) + "\n", "utf-8")
+const SETUP_SECRETS_PATH = ".setup-secrets.json"
+// task-builder.js's sharedEnvPath() — where adoptSetupSecrets() moves the
+// connection string (deleting .setup-secrets.json) on its first run.
+const SHARED_ENV_PATH = ["backend", ["", "env", "shared"].join(".")].join("/")
+
+function readEnvValue(path, key) {
+  if (!existsSync(path)) return ""
+  const m = readFileSync(path, "utf-8").match(new RegExp(`^${key}=(.*)$`, "m"))
+  return m ? m[1].trim() : ""
+}
+
+function writeMongoUri(uri) {
+  const existing = existsSync(SETUP_SECRETS_PATH) ? JSON.parse(readFileSync(SETUP_SECRETS_PATH, "utf-8")) : {}
+  existing.MONGODB_URI = uri
+  writeFileSync(SETUP_SECRETS_PATH, JSON.stringify(existing, null, 2) + "\n", "utf-8")
+}
+
+// The wizard's draft never holds a secret, so after a reinstall/refresh it
+// only learns WHETHER one is already saved (never the value) — the field
+// then shows "saved, leave blank to keep it". A localhost URI is the
+// "use local db" default, not one the human typed.
+function savedSecrets() {
+  let staged = ""
+  try {
+    staged = existsSync(SETUP_SECRETS_PATH) ? JSON.parse(readFileSync(SETUP_SECRETS_PATH, "utf-8")).MONGODB_URI || "" : ""
+  } catch {}
+  const mongoUri = staged || readEnvValue(SHARED_ENV_PATH, "MONGODB_URI")
+  return {
+    mongoUri: Boolean(mongoUri) && !/^mongodb:\/\/(localhost|127\.0\.0\.1)[:/]/i.test(mongoUri),
+    figmaToken: Boolean(readEnvValue(FIGMA_ENV_PATH, "FIGMA_API_KEY")),
   }
+}
+
+// Secrets typed into the wizard are saved straight to their gitignored
+// files as they're typed (never into the draft), so they survive a refresh
+// or reinstall before Continue is pressed.
+function saveWizardSecrets({ mongoUri, figmaToken } = {}) {
+  if (mongoUri) writeMongoUri(mongoUri)
+  if (figmaToken) writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${figmaToken}\n`, "utf-8")
+}
+
+function submitConfig(config) {
+  const alreadySaved = savedSecrets()
+  if (config.mongoUri) writeMongoUri(config.mongoUri)
   // The connection string (password included) lives ONLY in
   // .setup-secrets.json — confirmed live: it also sat in plain text in
-  // .setup-config.json, which nothing reads it from.
-  config = { ...config, databaseConfigured: Boolean(config.mongoUri) }
+  // .setup-config.json, which nothing reads it from. A blank one means
+  // "keep the saved one".
+  config = { ...config, databaseConfigured: Boolean(config.mongoUri) || alreadySaved.mongoUri }
   delete config.mongoUri
   // The Figma token goes to its own gitignored env file (covered by ".env.*"),
   // never the config — task-builder.js hands it to the Figma MCP server.
@@ -165,16 +204,15 @@ function submitConfig(config) {
   // none of these are copied to root up front anymore, so there's nothing
   // to remove; NEW-PROJECT-SETUP-PROMPT.md's Part 2 simply never writes a
   // conditionally-skipped file to its root path in the first place.
-  for (const api of config.externalApis || []) {
-    if (api.specPath) {
-      try {
-        mkdirSync("docs/api-contract/external", { recursive: true })
-        writeFileSync(`docs/api-contract/external/${api.slug}.yaml`, readFileSync(api.specPath, "utf-8"), "utf-8")
-      } catch {
-        // best-effort, same as setup-wizard.js — leave it for the human to add later
-      }
+  // The wizard uploads each spec's text (not a path); it's written to its
+  // contract file here and kept out of .setup-config.json.
+  config.externalApis = (config.externalApis || []).map(({ spec, specFileName, ...api }) => {
+    if (spec) {
+      mkdirSync("docs/api-contract/external", { recursive: true })
+      writeFileSync(`docs/api-contract/external/${api.slug}.yaml`, spec, "utf-8")
     }
-  }
+    return api
+  })
   writeFileSync(".setup-config.json", JSON.stringify(config, null, 2) + "\n", "utf-8")
   wizardSubmitted = true
 }
@@ -277,19 +315,57 @@ function getLoggedInCursorAccountEmail() {
 
 // ─── Setup chat (Claude turns) ──────────────────────────────────────────────
 
-const SETUP_CHAT_ARGS = ["--print", "--permission-mode", "bypassPermissions"]
+// A fixed model, not whatever the human's CLI defaults to — confirmed live: a
+// setup session on the CLI default ignored the master prompt's fixed-stack
+// rule and offered React Native/Flutter. model-config.json's claude
+// "setup-chat" overrides it.
+const DEFAULT_SETUP_CHAT_MODEL = "claude-opus-5-5"
+function setupChatModel() {
+  return readModelConfig()?.claude?.["setup-chat"] || DEFAULT_SETUP_CHAT_MODEL
+}
+function setupChatArgs() {
+  return ["--print", "--permission-mode", "bypassPermissions", "--model", setupChatModel()]
+}
 const CLAUDE_TURN_TIMEOUT_MS = 8 * 60 * 1000
+
+// The master prompt says this too (Part 1, 6b), but buried in a long system
+// prompt it lost to the model's own instinct to "help" — confirmed live: told
+// the app targets Android TV and a watch, the session offered React Native,
+// Expo and Flutter as choices. Repeated where it carries weight: the first
+// message, and every Part 1 turn.
+const STACK_RULE =
+  "Fixed tech stack — never ask the user to choose technologies and never offer alternatives: React + Vite + TypeScript + Tailwind for the UI, Node.js + Express + Mongoose + MongoDB microservices behind api-gateway for the backend, and Capacitor (the same React app, wrapped) for Android/iOS. This builder can't build anything else — not React Native, Expo, Flutter, Next.js, Kotlin/Swift, or Wear OS / Android TV / watch apps. If the user asks for one of those, say plainly it isn't supported, offer what is, and record the unsupported part as out of scope in .doc/product-definition.md."
+
 const SETUP_CHAT_FIRST_MESSAGE = [
   "Let's begin. Start with Part 1's questions.",
+  STACK_RULE,
   "Note: there is no interactive question tool available in this session — ask every question as plain text in your response, never attempt to invoke one.",
   'Whenever a question has a small fixed set of options (e.g. a yes/no or A-vs-B choice), end your response with one extra line in exactly this format: CHOICES: Option one | Option two | Option three (2-6 options, each a short label in the same language as your question, no markdown formatting on that line). Omit the CHOICES line entirely for open-ended questions with no fixed options.',
-  "Hard constraint, confirmed at the start of every turn: this session only ever fills in template files (Phase 0 through E, ending in orchestrator.config.json and .plan/000-backlog.md) — it never writes real application code (no server/, src/, models, routes, or any other project source file) and never starts any server or long-running process (no npm run dev, no background tasks). The actual build happens later, in a separate session, via this package's task-builder.js. If you find yourself about to write a source file or run a server, stop — that's a sign you've drifted out of this process's scope.",
+  "Hard constraint, confirmed at the start of every turn: this session only ever fills in template files (Phase 0 through E, ending in orchestrator.config.json and .plan/000-backlog.md) — it never writes real application code (no server/, src/, models, routes, or any other project source file) and never starts any server or long-running process (no npm run dev, no background tasks). The actual build happens later, in a separate session that this app starts on its own once every file in .setup-progress.md is approved or skip — never tell the user to run task-builder.js or any command to start it. If you find yourself about to write a source file or run a server, stop — that's a sign you've drifted out of this process's scope.",
 ].join(" ")
 
 let chatHistory = [] // [{ role: "assistant"|"user", text, choices? }]
 let chatSessionId = null
 let chatBusy = false
-let setupComplete = existsSync("orchestrator.config.json")
+// Setup is complete only when there's evidence of it, not merely because
+// orchestrator.config.json exists — confirmed live: the setup session wrote
+// that file early (and invalid) in the middle of Part 1, so every start went
+// straight to the dashboard and task-builder.js crashed on a missing
+// docs/PRD.md. Complete = the config, plus Part 1 confirmed and every file
+// approved in .setup-progress.md, plus the files task-builder.js can't run without.
+function setupIsComplete() {
+  if (!existsSync("orchestrator.config.json")) return false
+  if (!["docs/PRD.md", ".plan/000-backlog.md", ".setup-progress.md"].every((p) => existsSync(p))) return false
+  const progress = readFileSync(".setup-progress.md", "utf-8")
+  if (!/^## Part 1 answers \(confirmed/m.test(progress)) return false
+  const files = progress.split(/^## Files\s*$/m)[1]
+  if (files === undefined) return false
+  return !/\b(pending|drafted)\b/i.test(files.split(/^## /m)[0])
+}
+let setupComplete = setupIsComplete()
+if (!setupComplete && existsSync("orchestrator.config.json")) {
+  console.log("[dev-server] orchestrator.config.json exists, but setup isn't finished yet (see .setup-progress.md) — continuing the setup, not the build.")
+}
 
 // ─── Chat session persistence ───────────────────────────────────────────────
 // Every dev-server.js restart used to always open a brand-new claude session
@@ -422,7 +498,7 @@ function part1ProgressReminder() {
     // unreadable — still remind
   }
   if (/^## Files\b/m.test(progressText)) return ""
-  return "\n\n(Bookkeeping, never mention it: if this message answers a Part 1 question, record that answer in .setup-progress.md under `## Part 1 answers (in progress)` now, before replying — one numbered line per question, as the master prompt's Resuming section specifies.)"
+  return "\n\n(Bookkeeping, never mention it: if this message answers a Part 1 question, record that answer in .setup-progress.md under `## Part 1 answers (in progress)` now, before replying — one numbered line per question, as the master prompt's Resuming section specifies. Reminder — " + STACK_RULE + ")"
 }
 
 // Appended to the first message of a fresh or resumed session, but only when
@@ -543,13 +619,43 @@ function runClaudeTurn(args, inputText, onText, onToolUse) {
       err += d.toString()
     })
     child.on("close", (code) => {
-      const out = (resultText ?? assistantText).trim()
+      // Every text block of the turn, not just the final one (`result`) —
+      // confirmed live: the Phase 0 review summary was written mid-turn,
+      // the turn went on to Phase A, and only its last line ever reached the
+      // chat; the summary had flashed by as live text and vanished.
+      const out = (assistantText.trim() || resultText || "").trim()
       settle({ out, err: err.trim(), code: resultText !== null ? 0 : code, sessionId: capturedSessionId })
     })
     child.on("error", (e) => settle({ out: "", err: e.message, code: -1 }))
     child.stdin.write(inputText)
     child.stdin.end()
   })
+}
+
+// A reply that asks the user to pick a tech stack, or offers an unsupported
+// technology as a choice, never reaches them: the session is told why and
+// rewrites it, once. Plain mentions ("React Native isn't supported") pass —
+// only a stack question or an unsupported option in the CHOICES line trips it.
+const UNSUPPORTED_TECH = /\b(react[\s-]?native|expo|flutter|next\.?js|kotlin|swift(?:ui)?|ionic|cordova|xamarin|maui|vue|angular|svelte|wear\s?os)\b/i
+const STACK_QUESTION = /\b(which|what)\b[^?\n]{0,80}\b(stack|technolog(?:y|ies))\b[^?\n]*\?/i
+function stackDrift(out) {
+  const { text, choices } = parseChoices(out)
+  if (choices?.some((c) => UNSUPPORTED_TECH.test(c))) return "it offered an unsupported technology as a choice"
+  if (STACK_QUESTION.test(text)) return "it asked the user to choose the tech stack"
+  return null
+}
+
+async function runSetupTurn(args, inputText) {
+  const result = await runClaudeTurn(args, inputText, onChatText, onChatToolUse)
+  const drift = result.code === 0 && stackDrift(result.out)
+  if (!drift || !result.sessionId) return result
+  chatLiveText = ""
+  const correction = await runClaudeTurn(
+    [...setupChatArgs(), "--resume", result.sessionId],
+    `(From the setup system, not the user — they never saw your last reply because ${drift}.) ${STACK_RULE} Write your reply again without asking about the stack: if the user asked for something unsupported, tell them so and move on to the next question.`,
+    onChatText, onChatToolUse
+  )
+  return correction.code === 0 ? { ...correction, sessionId: correction.sessionId || result.sessionId } : result
 }
 
 function parseChoices(text) {
@@ -563,7 +669,7 @@ function parseChoices(text) {
 // real Claude usage-limit block apart from any other error — reused here so
 // the setup chat's voice cue picks the right file (session-limit.mp3, not
 // the generic waiting-approval one) for the same condition.
-const SESSION_LIMIT_PATTERN = /hit your (?:session|usage) limit|resets?\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i
+const SESSION_LIMIT_PATTERN = /hit your (?:\w+ )?limit|resets?\s+(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i
 function isSessionLimitError(text) {
   return Boolean(text) && SESSION_LIMIT_PATTERN.test(text)
 }
@@ -611,10 +717,9 @@ async function startChat() {
   // text, not a path, so it would set the system prompt to the literal
   // string "development/NEW-PROJECT-SETUP-PROMPT.md" instead of that file's
   // contents.
-  const result = await runClaudeTurn(
-    [...SETUP_CHAT_ARGS, "--system-prompt-file", SETUP_PROMPT_PATH],
-    SETUP_CHAT_FIRST_MESSAGE + progressNote(),
-    onChatText, onChatToolUse
+  const result = await runSetupTurn(
+    [...setupChatArgs(), "--system-prompt-file", SETUP_PROMPT_PATH],
+    SETUP_CHAT_FIRST_MESSAGE + progressNote()
   )
   chatBusy = false
   chatLiveText = ""
@@ -629,7 +734,7 @@ async function startChat() {
   const { text, choices } = parseChoices(result.out)
   chatHistory.push({ role: "assistant", text, choices })
   chatSessionLimitHit = isSessionLimitError(text)
-  if (existsSync("orchestrator.config.json")) setupComplete = true
+  if (setupIsComplete()) setupComplete = true
 }
 
 // A dev-server.js restart calls this instead of startChat() whenever a saved
@@ -647,7 +752,7 @@ async function resumeChat(savedSessionId) {
   const RESUME_MESSAGE =
     "Resuming this conversation after a dev-server.js restart — you have full memory of everything discussed so far in this session. Continue exactly where you left off; do not restart Part 1 or re-ask anything already answered. This restart is an implementation detail — don't mention it to the user; if anything, a brief plain-language 'picking up where we left off' is enough." +
     progressNote()
-  const result = await runClaudeTurn([...SETUP_CHAT_ARGS, "--resume", savedSessionId], RESUME_MESSAGE, onChatText, onChatToolUse)
+  const result = await runSetupTurn([...setupChatArgs(), "--resume", savedSessionId], RESUME_MESSAGE)
   chatBusy = false
   chatLiveText = ""
   chatLiveActivity = null
@@ -661,7 +766,7 @@ async function resumeChat(savedSessionId) {
   const { text, choices } = parseChoices(result.out)
   chatHistory.push({ role: "assistant", text, choices })
   chatSessionLimitHit = isSessionLimitError(text)
-  if (existsSync("orchestrator.config.json")) setupComplete = true
+  if (setupIsComplete()) setupComplete = true
 }
 
 // The one place that decides whether to resume or start fresh — every
@@ -679,10 +784,9 @@ async function sendChatMessage(message) {
   chatSessionLimitHit = false
   chatLiveText = ""
   chatLiveActivity = null
-  const result = await runClaudeTurn(
-    [...SETUP_CHAT_ARGS, ...(chatSessionId ? ["--resume", chatSessionId] : ["--continue"])],
-    message + part1ProgressReminder(),
-    onChatText, onChatToolUse
+  const result = await runSetupTurn(
+    [...setupChatArgs(), ...(chatSessionId ? ["--resume", chatSessionId] : ["--continue"])],
+    message + part1ProgressReminder()
   )
   chatBusy = false
   chatLiveText = ""
@@ -697,7 +801,7 @@ async function sendChatMessage(message) {
   const { text, choices } = parseChoices(result.out)
   chatHistory.push({ role: "assistant", text, choices })
   chatSessionLimitHit = isSessionLimitError(text)
-  if (existsSync("orchestrator.config.json")) setupComplete = true
+  if (setupIsComplete()) setupComplete = true
 }
 
 // ─── Dashboard handoff ──────────────────────────────────────────────────────
@@ -844,16 +948,16 @@ const server = http.createServer(async (req, res) => {
   // written once, on final submit) so autosaving a draft never itself
   // triggers the wizard->models phase transition early.
   if (req.method === "GET" && url.pathname === "/api/wizard/draft") {
-    if (!existsSync(WIZARD_DRAFT_PATH)) return sendJson(res, 200, null)
+    let draft = null
     try {
-      return sendJson(res, 200, JSON.parse(readFileSync(WIZARD_DRAFT_PATH, "utf-8")))
-    } catch {
-      return sendJson(res, 200, null)
-    }
+      if (existsSync(WIZARD_DRAFT_PATH)) draft = JSON.parse(readFileSync(WIZARD_DRAFT_PATH, "utf-8"))
+    } catch {}
+    return sendJson(res, 200, { ...draft, savedSecrets: savedSecrets() })
   }
 
   if (req.method === "POST" && url.pathname === "/api/wizard/draft") {
-    const draft = await readBody(req)
+    const { secrets, ...draft } = await readBody(req)
+    saveWizardSecrets(secrets)
     writeFileSync(WIZARD_DRAFT_PATH, JSON.stringify(draft), "utf-8")
     return sendJson(res, 200, { ok: true })
   }
@@ -873,6 +977,15 @@ const server = http.createServer(async (req, res) => {
     } finally {
       rmSync(zipPath, { force: true })
     }
+  }
+
+  // The wizard checks the Figma token as it's typed — one /meta call, which
+  // doesn't count against the plan's content quota. The token is only used
+  // for this call here; it's saved on submit (see the figmaToken handling).
+  if (req.method === "POST" && url.pathname === "/api/wizard/figma-check") {
+    const { fileKey, token } = (await readBody(req)) || {}
+    if (!fileKey || !token) return sendJson(res, 400, { error: "fileKey and token are required." })
+    return sendJson(res, 200, { problem: await checkFigmaToken(String(token).trim(), String(fileKey)) })
   }
 
   if (req.method === "GET" && url.pathname === "/api/wizard/design-status") {
@@ -901,7 +1014,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/chat") {
-    return sendJson(res, 200, { history: chatHistory, busy: chatBusy, done: setupComplete, sessionLimitHit: chatSessionLimitHit, liveText: chatLiveText, liveActivity: chatLiveActivity, progress: setupProgress() })
+    return sendJson(res, 200, { history: chatHistory, busy: chatBusy, done: setupComplete, sessionLimitHit: chatSessionLimitHit, liveText: chatLiveText, liveActivity: chatLiveActivity, progress: setupProgress(), dataModelExists: existsSync("docs/data-model.md") })
   }
 
   if (req.method === "POST" && url.pathname === "/api/chat/message") {

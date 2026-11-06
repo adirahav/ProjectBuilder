@@ -105,7 +105,8 @@ Write this as a bulleted list of decisions, one per sub-topic, matching the refe
 Once docs/api-contract/*.yaml or the equivalent OpenAPI files exist (built during the skill-
 template phase), summarize each service's routes here as a method/route/purpose table, grouped
 by resource. Treat this section as a living index into the real contract files, not the source
-of truth itself.
+of truth itself. What each endpoint does beyond its contract (auth, side effects, failure,
+concurrency) lives in docs/api-behavior/api-behavior.<service>.md — link to it, don't copy it.
 -->
 
 ---

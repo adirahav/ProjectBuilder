@@ -1,14 +1,14 @@
 {
   "claude": {
-    "planning": "claude-sonnet-5",
-    "planning-revise": "claude-sonnet-5",
-    "designer": "claude-opus-5",
-    "frontend": "claude-opus-5",
-    "qa": "claude-sonnet-5",
-    "security": "claude-sonnet-5",
-    "security-audit": "claude-opus-5",
-    "orchestrator-chat": "claude-sonnet-5",
-    "finding-router": "claude-haiku-4-5-20251001"
+    "planning": "claude-opus-5-5",
+    "planning-revise": "claude-sonnet-5-5",
+    "designer": "claude-opus-5-5",
+    "frontend": "claude-opus-5-5",
+    "qa": "claude-sonnet-5-5",
+    "security": "claude-sonnet-5-5",
+    "security-audit": "claude-opus-5-5",
+    "orchestrator-chat": "claude-sonnet-5-5",
+    "finding-router": "claude-haiku-5-5"
   },
   "cursor": {
     "planning": "gemini-3.1-pro",

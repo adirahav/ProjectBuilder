@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <title>Agent Dashboard</title>
+<link rel="icon" type="image/svg+xml" id="favicon">
 <style>
   :root {
     --bg: #0b0b10;
@@ -27,7 +28,9 @@
   }
   #layout {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    /* The left column's width is draggable (#splitter, below) — --left-w is
+       set by its script and remembered per browser; 50/50 by default. */
+    grid-template-columns: minmax(0, var(--left-w, 50vw)) minmax(0, 1fr);
     grid-template-rows: auto 1fr;
     height: 100vh;
     gap: 0;
@@ -49,7 +52,22 @@
     justify-content: center;
     border-right: 1px solid var(--border);
   }
-  #ring { position: relative; width: min(70vh, 560px); height: min(70vh, 560px); }
+  /* Shrinks with a narrowed left column (the splitter) instead of spilling out. */
+  #ring { position: relative; width: min(70vh, 560px, calc(var(--left-w, 50vw) * 0.9)); height: min(70vh, 560px, calc(var(--left-w, 50vw) * 0.9)); }
+  /* The draggable divider between the agent graph and the right panel. */
+  #splitter {
+    position: fixed; top: 0; bottom: 0; z-index: 50;
+    left: calc(var(--left-w, 50vw) - 4px); width: 8px;
+    cursor: col-resize; touch-action: none;
+  }
+  #splitter::after {
+    content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
+    background: transparent; transition: background 0.15s;
+  }
+  #splitter:hover::after, body.splitter-dragging #splitter::after { background: var(--orchestrator, #f0b429); }
+  /* While dragging, iframes (mockups, the live app) must not swallow the mouse. */
+  body.splitter-dragging { cursor: col-resize; user-select: none; }
+  body.splitter-dragging iframe { pointer-events: none; }
   svg#beams { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   .beam {
     stroke: var(--idle);
@@ -179,6 +197,14 @@
   .right-tab:disabled { opacity: 0.4; cursor: default; }
   .right-tab-panel { display: none; flex-direction: column; min-height: 0; flex: 1; }
   .right-tab-panel.active { display: flex; }
+  /* Data Model tab — docs/data-model.md rendered, its Mermaid diagram drawn. */
+  .datamodel-path { font-size: 12px; font-family: ui-monospace, monospace; color: var(--dim); }
+  #datamodel-content { flex: 1; min-height: 0; overflow: auto; padding: 4px 4px 16px; font-size: 13px; line-height: 1.6; color: var(--text); }
+  #datamodel-content h1, #datamodel-content h2, #datamodel-content h3 { margin: 1em 0 0.4em; line-height: 1.3; }
+  #datamodel-content code { font-family: ui-monospace, monospace; font-size: 12px; background: var(--panel); padding: 1px 5px; border-radius: 4px; }
+  #datamodel-content table { border-collapse: collapse; margin: 12px 0; }
+  #datamodel-content th, #datamodel-content td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+  #datamodel-content .mermaid { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin: 12px 0; overflow-x: auto; text-align: center; }
   #status-card {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -200,7 +226,7 @@
   #status-card .thinking { margin-top: 8px; font-size: 13px; font-style: italic; color: var(--dim); min-height: 1.2em; margin-bottom:2.0em }
   #status-card .updated { margin-top: 10px; font-size: 11px; color: var(--dim); }
 
-  #session-limit-banner {
+  #session-limit-banner, #figma-render-banner {
     margin-top: 12px; padding: 8px 12px;
     border-radius: 8px;
     background: rgba(240, 180, 41, 0.12);
@@ -208,7 +234,12 @@
     color: var(--orchestrator);
     font-size: 13px; font-weight: 600;
   }
-  #session-limit-banner:empty { display: none; }
+  #session-limit-banner[hidden], #figma-render-banner[hidden] { display: none; }
+  #figma-render-note { margin-top: 4px; font-size: 12px; font-weight: 400; color: var(--dim); }
+  #auto-resume-switch { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-weight: 400; color: var(--text); cursor: pointer; }
+  #auto-resume-switch input { margin: 0; cursor: pointer; }
+  #auto-resume-note { margin-top: 4px; font-size: 12px; font-weight: 400; color: var(--dim); }
+  #auto-resume-note:empty { display: none; }
 
   /* Everything else in this panel (the orange dot, the gold "orchestrator"
      accent color used throughout) means "something is happening" — none of
@@ -366,6 +397,46 @@
   .chat-note-delete-btn:hover:not(:disabled) { color: var(--text); border-color: #e57373; }
   .chat-note-delete-btn.armed { color: #e57373; border-color: #e57373; background: rgba(229, 115, 115, 0.12); }
   .chat-note-delete-btn:disabled { opacity: 0.5; cursor: default; }
+  /* One accordion item per question — a note and every reply to it — or per
+     orchestrator message that answers none. Closed: the question, two lines
+     at most; open: all of it, then the discussion under it. Requested
+     directly: the flat log, every message in full, was very hard to read. */
+  .chat-thread { border-bottom: 1px solid var(--border); }
+  .chat-thread:last-child { border-bottom: none; }
+  .chat-thread-head {
+    display: block; width: 100%; text-align: left; cursor: pointer;
+    background: none; border: none; border-left: 3px solid transparent; border-radius: 0;
+    padding: 8px 8px 8px 10px; color: var(--text); font: inherit;
+  }
+  .chat-thread-head:hover { background: rgba(255, 255, 255, 0.04); }
+  .chat-thread.question .chat-thread-head { border-left-color: var(--orchestrator); }
+  .chat-thread.question.open .chat-thread-head { background: rgba(240, 180, 41, 0.10); }
+  .chat-thread-meta { font-size: 10px; color: var(--dim); margin-bottom: 3px; }
+  .chat-thread-meta .pending { color: #f0b429; }
+  .chat-thread-title {
+    font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; text-align: start;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  }
+  .chat-thread.question .chat-thread-title { font-weight: 700; }
+  /* The run's own messages (APKs ready, ...) step back: one dim line. */
+  .chat-thread:not(.question) .chat-thread-title { -webkit-line-clamp: 1; line-clamp: 1; color: var(--dim); }
+  .chat-thread:not(.question).open .chat-thread-title { color: var(--text); }
+  .chat-thread.open .chat-thread-title { display: block; }
+  .chat-thread-body { padding: 0 8px 10px 22px; }
+  .chat-thread-body .chat-log-entry {
+    border-bottom: none; border-left: 2px solid var(--border);
+    padding: 4px 0 4px 10px; margin-top: 8px;
+  }
+  .chat-thread-body .chat-log-entry.lead { border-left: none; padding-left: 0; margin-top: 0; }
+  /* The Chat tab, expanded (#chat-expand) — the same panel, near full screen,
+     like the Data Model's expanded view; everything in it keeps working. */
+  #panel-chat.expanded {
+    position: fixed; inset: 24px; z-index: 200;
+    background: var(--bg, #0b0b10); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 18px; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.7);
+  }
+  #panel-chat.expanded > * { width: 100%; max-width: 980px; margin-left: auto; margin-right: auto; }
+  #panel-chat.expanded .chat-thread-title, #panel-chat.expanded .chat-log-entry { font-size: 14px; }
   #chat-history-toggle {
     display: block; width: 100%; text-align: left;
     background: none; border: none; border-bottom: 1px solid var(--border);
@@ -395,16 +466,31 @@
   /* Images sent with a note, shown in the chat log; click opens full size. */
   .chat-log-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .chat-log-images img { height: 80px; max-width: 160px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); cursor: zoom-in; }
-  #chat-text {
+  #chat-controls { align-items: flex-end; }
+  #chat-text, .chat-note-edit-text {
     flex: 1; min-width: 0;
-    font-size: 13px;
+    font-size: 13px; font-family: inherit; line-height: 1.4;
     padding: 7px 10px;
     border-radius: 8px;
     border: 1px solid var(--border);
     background: var(--panel);
     color: var(--text);
+    resize: none;
+    max-height: 160px; overflow-y: auto; /* grows with Shift+Enter lines, then scrolls */
   }
-  #chat-text:focus { outline: none; border-color: var(--orchestrator); }
+  #chat-text:focus, .chat-note-edit-text:focus { outline: none; border-color: var(--orchestrator); }
+  .chat-note-edit-text { display: block; width: 100%; box-sizing: border-box; margin-top: 2px; white-space: pre-wrap; }
+  .chat-note-edit-btn {
+    font-size: 10px; padding: 2px 8px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: none; color: var(--dim);
+    cursor: pointer;
+  }
+  .chat-note-edit-btn:hover:not(:disabled) { color: var(--text); border-color: var(--orchestrator); }
+  .chat-note-edit-btn.save { color: var(--text); border-color: var(--orchestrator); background: rgba(240, 180, 41, 0.12); }
+  .chat-note-edit-btn:disabled { opacity: 0.5; cursor: default; }
+  .chat-log-edited { color: var(--dim); font-size: 10px; }
+  .chat-note-edit-error { color: #e57373; font-size: 10px; }
   #chat-send {
     font-size: 12px; font-weight: 600;
     padding: 7px 14px;
@@ -431,13 +517,29 @@
      column — nowhere near enough to actually judge a real page layout.
      This overlay just gives the same mockup iframe almost the whole
      viewport instead. */
-  #mockup-zoom-overlay {
+  #mockup-zoom-overlay, #datamodel-zoom-overlay {
     position: fixed; inset: 0; z-index: 200;
     display: none;
     align-items: center; justify-content: center;
     background: rgba(0, 0, 0, 0.7);
   }
-  #mockup-zoom-overlay.active { display: flex; }
+  #mockup-zoom-overlay.active, #datamodel-zoom-overlay.active { display: flex; }
+  /* Data model, expanded: the diagram alone, zoomable and scrollable. */
+  #datamodel-zoom-panel {
+    width: calc(100vw - 48px); height: calc(100vh - 48px);
+    display: flex; flex-direction: column;
+    background: var(--bg, #0b0b10); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  }
+  #datamodel-zoom-header {
+    display: flex; align-items: center; gap: 8px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 700; flex-shrink: 0;
+  }
+  #datamodel-zoom-header .datamodel-zoom-title { flex: 1; }
+  #datamodel-zoom-header button { font-size: 13px; padding: 4px 10px; }
+  #datamodel-zoom-close-btn { background: none !important; border: none !important; color: var(--text); font-size: 18px !important; cursor: pointer; }
+  #datamodel-zoom-level { font-size: 12px; color: var(--dim); min-width: 44px; text-align: center; font-weight: 400; }
+  #datamodel-zoom-body { flex: 1; min-height: 0; overflow: auto; padding: 24px; background: var(--panel); text-align: center; }
+  #datamodel-zoom-body svg { display: inline-block; }
   #mockup-zoom-panel {
     width: calc(100vw - 48px);
     height: calc(100vh - 48px);
@@ -592,7 +694,7 @@
   #history-list { flex: 1; min-height: 0; overflow-y: auto; font-size: 12px; }
   #history-table { width: 100%; border-collapse: collapse; }
   #history-table th { text-align: left; color: var(--dim); font-weight: 600; padding: 4px 8px 6px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); }
-  #history-table th:last-child, #history-table td:last-child { text-align: right; }
+  #history-table th:not(:first-child), #history-table td:not(:first-child) { text-align: right; white-space: nowrap; }
   #history-table td { padding: 4px 8px; border-bottom: 1px solid rgba(255,255,255,0.04); color: var(--text); }
   #history-table td:first-child { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #history-table tr:last-child td { border-bottom: none; }
@@ -652,7 +754,10 @@
     border-radius: 12px;
     background: #fff;
   }
-  h1 {
+  /* body > — the dashboard's own title only. A bare `h1` also caught the
+     Data Model tab's rendered "# <Project> — Data Model" heading, which then
+     sat pinned in the header under this one. */
+  body > h1 {
     position: absolute; top: 16px; left: 24px;
     /* Above #stage — a later, positioned sibling that otherwise covers this
        header and swallowed every click on its badges (the APK download). */
@@ -872,6 +977,7 @@
 </head>
 <body>
 <h1>AGENT DASHBOARD <span id="claude-account-badge" title="LLM provider and account this run is authenticated as"></span><span id="running-model-badge" title="Model each agent is running on right now"></span><span id="apk-menu" class="build-menu" hidden><button type="button" id="apk-badge" class="build-badge"></button><span id="apk-menu-list" class="build-menu-list" hidden></span></span><span id="ios-menu" class="build-menu" hidden><button type="button" id="ios-badge" class="build-badge"></button><span id="ios-menu-list" class="build-menu-list" hidden></span></span></h1>
+<div id="splitter" title="Drag to resize · double-click for 50/50"></div>
 <div id="layout">
   <div id="stage">
     <div id="ring">
@@ -884,6 +990,7 @@
       <button id="view-tasks-btn">☑️ All Tasks</button>
       <button id="live-models-btn">🧠 Edit Models</button>
       <button id="live-gates-btn">⚙️ Edit Setup</button>
+      <button id="figma-refresh-btn" style="display:none">🎨 Refresh Design</button>
       <button id="sound-toggle">🔇 Click to enable voice cues</button>
     </div>
     <div id="status-card">
@@ -893,7 +1000,15 @@
       <div class="message" id="active-message">Waiting for the loop to start…</div>
       <div class="thinking" id="active-thinking"></div>
       <div class="updated" id="active-updated"></div>
-      <div id="session-limit-banner"></div>
+      <div id="session-limit-banner" hidden>
+        <div id="session-limit-text"></div>
+        <label id="auto-resume-switch"><input type="checkbox" id="auto-resume-toggle"> Resume automatically when it resets</label>
+        <div id="auto-resume-note"></div>
+      </div>
+      <div id="figma-render-banner" hidden>
+        <div id="figma-render-text"></div>
+        <div id="figma-render-note"></div>
+      </div>
       <div id="respond-box">
         <div id="respond-prompt"></div>
         <button id="view-plan-btn" style="display:none">📄 View Plan</button>
@@ -917,6 +1032,7 @@
       <button class="right-tab" id="tab-liveapp" data-panel="panel-liveapp" disabled title="Waiting for the frontend dev server to respond…">🌐 Live App</button>
       <button class="right-tab" id="tab-design" data-panel="panel-design" style="display:none">🖌️ Design</button>
       <button class="right-tab" id="tab-plan" data-panel="panel-plan">📋 Plan</button>
+      <button class="right-tab" id="tab-datamodel" data-panel="panel-datamodel" style="display:none">🗂 Data Model</button>
       <button class="right-tab" id="tab-reports" data-panel="panel-reports">📄 Reports</button>
       <button class="right-tab" id="tab-chat" data-panel="panel-chat">💬 Chat<span id="chat-pending-badge" style="display:none"></span></button>
     </div>
@@ -927,7 +1043,7 @@
         <div id="cost-summary"></div>
         <div id="history-list">
           <table id="history-table">
-            <thead><tr><th>Task</th><th>USD</th></tr></thead>
+            <thead><tr><th>Task</th><th title="Time agents actually worked on the task — waits for you are not counted">Time</th><th>USD</th></tr></thead>
             <tbody id="history-tbody"></tbody>
           </table>
         </div>
@@ -967,6 +1083,19 @@
       <pre id="plan-content" style="display:none"></pre>
     </div>
 
+    <!-- docs/data-model.md drawn — the Mermaid ER diagram of every
+         collection, re-read each time the tab opens (agents keep it current). -->
+    <div class="right-tab-panel" id="panel-datamodel">
+      <div class="panel-header">
+        <span class="datamodel-path">docs/data-model.md</span>
+        <div style="display:flex; gap:8px;">
+          <button id="datamodel-expand" class="panel-refresh" title="Open the diagram large, with zoom" disabled>⤢ Expand</button>
+          <button id="datamodel-refresh" class="panel-refresh" title="Reload the diagram">↻ Refresh</button>
+        </div>
+      </div>
+      <div id="datamodel-content">Loading…</div>
+    </div>
+
     <div class="right-tab-panel" id="panel-reports">
       <div class="panel-header">
         <select id="report-select"></select>
@@ -985,11 +1114,15 @@
          POST /note and addressed at the next real checkpoint — see
          takePendingNotes() in task-builder.js. -->
     <div class="right-tab-panel" id="panel-chat">
+      <div class="panel-header">
+        <span>Chat</span>
+        <button id="chat-expand" class="panel-refresh" title="Open the chat large (Esc closes)">⤢ Expand</button>
+      </div>
       <div id="chat-empty">Nothing sent yet. Addressed at the next checkpoint, not instantly.</div>
       <div id="chat-log"></div>
       <div id="chat-attachments"></div>
       <div id="chat-controls">
-        <input type="text" id="chat-text" placeholder="Message the orchestrator…" autocomplete="off">
+        <textarea id="chat-text" rows="1" placeholder="Message the orchestrator… (Shift+Enter for a new line)" autocomplete="off"></textarea>
         <button id="chat-send">Send</button>
       </div>
       <div id="chat-status"></div>
@@ -1024,6 +1157,20 @@
       <button id="plan-view-approve-btn">✅ Approve as-is</button>
       <button id="plan-view-submit-btn">Submit</button>
     </div>
+  </div>
+</div>
+
+<div id="datamodel-zoom-overlay">
+  <div id="datamodel-zoom-panel">
+    <div id="datamodel-zoom-header">
+      <span class="datamodel-zoom-title">Data model</span>
+      <button id="datamodel-zoom-out" title="Zoom out">−</button>
+      <span id="datamodel-zoom-level">100%</span>
+      <button id="datamodel-zoom-in" title="Zoom in">+</button>
+      <button id="datamodel-zoom-fit" title="Fit to the window">Fit</button>
+      <button id="datamodel-zoom-close-btn" title="Close (Esc)">✕</button>
+    </div>
+    <div id="datamodel-zoom-body"></div>
   </div>
 </div>
 
@@ -1476,6 +1623,45 @@ async function openLiveGates() {
 }
 
 document.getElementById("live-gates-btn").addEventListener("click", openLiveGates);
+
+// 🎨 Refresh Design — Figma projects only. The orchestrator keeps a local copy
+// of the design and only checks for changes before each task; this forces a
+// full re-fetch then (e.g. right after changing the design in Figma).
+const figmaRefreshBtn = document.getElementById("figma-refresh-btn");
+async function updateFigmaRefreshBtn() {
+  try {
+    const data = await (await fetch("/figma-cache.json", { cache: "no-store" })).json();
+    figmaRefreshBtn.style.display = data.enabled ? "" : "none";
+    // Screens without a render are built from their outline alone — say so
+    // before the next screen is built that way, not only in the log.
+    const renderBanner = document.getElementById("figma-render-banner");
+    renderBanner.hidden = !data.enabled || !data.unrendered;
+    if (!data.enabled) return;
+    if (data.unrendered) {
+      document.getElementById("figma-render-text").textContent =
+        `🎨 ${data.unrendered} of ${data.screens} Figma screen(s) have no picture yet — until they do, agents build them from the outline only, so they may not match the design.`;
+      // The human only has something to do after a failure, and even then
+      // only to skip the wait — pressing Refresh otherwise just spends quota.
+      document.getElementById("figma-render-note").textContent = data.renderRetryAt
+        ? `Fetching them failed. Nothing to do — it's tried again automatically from ${new Date(data.renderRetryAt).toLocaleString()}. To try sooner, press 🎨 Refresh Design.`
+        : "Nothing to do — they're fetched automatically before the next task.";
+    }
+    figmaRefreshBtn.disabled = data.refreshRequested;
+    figmaRefreshBtn.textContent = data.refreshRequested ? "🎨 Refresh queued" : "🎨 Refresh Design";
+    figmaRefreshBtn.title = data.refreshRequested
+      ? "The design is fetched from Figma again before the next task starts."
+      : data.fetchedAt
+        ? `Local copy of the Figma design: ${data.screens} screen(s), fetched ${new Date(data.fetchedAt).toLocaleString()}. Click to fetch it again before the next task.`
+        : "No local copy of the Figma design yet. Click to fetch it before the next task.";
+  } catch {}
+}
+figmaRefreshBtn.addEventListener("click", async () => {
+  figmaRefreshBtn.disabled = true;
+  try { await fetch("/figma-refresh", { method: "POST" }); } catch {}
+  updateFigmaRefreshBtn();
+});
+updateFigmaRefreshBtn();
+setInterval(updateFigmaRefreshBtn, 15000);
 document.getElementById("live-gates-close-btn").addEventListener("click", () => liveGatesOverlay.classList.remove("active"));
 liveGatesOverlay.addEventListener("click", (e) => {
   if (e.target === liveGatesOverlay) liveGatesOverlay.classList.remove("active");
@@ -1741,6 +1927,20 @@ viewTasksOverlay.addEventListener("click", (e) => {
 // made the plain disabled state flash by too quickly to notice, so a click
 // that genuinely registered still looked like "did anything happen?" with
 // nothing to look back at once the box updates on the next poll.
+// True while a switch change is on its way — the poll doesn't flip the
+// checkbox back to the old value in the meantime.
+let autoResumeSaving = false;
+document.getElementById("auto-resume-toggle").addEventListener("change", async (e) => {
+  autoResumeSaving = true;
+  try {
+    await fetch("/auto-resume-after-limit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: e.target.checked }) });
+  } catch {
+    e.target.checked = !e.target.checked;
+  } finally {
+    autoResumeSaving = false;
+  }
+});
+
 async function sendRespond(text, sourceBtn) {
   const sendBtn = document.getElementById("respond-send");
   const continueBtn = document.getElementById("respond-continue");
@@ -1834,20 +2034,27 @@ document.getElementById("respond-continue").addEventListener("click", () => {
 // "pending" and this reverts back to a plain, clickable "▶ Run now".
 const inFlightNoteTs = new Set();
 
-function makeChatLogEntry(e) {
+// `lead`: the thread's own first message, whose author, time and text its
+// accordion header already shows — only the rest (editor, images, status
+// and buttons) goes here.
+function makeChatLogEntry(e, { lead = false } = {}) {
   const entry = document.createElement("div");
-  entry.className = "chat-log-entry" + (e.status === "pending" ? " pending" : "");
-  const timeEl = document.createElement("div");
-  timeEl.className = "chat-log-time";
-  timeEl.textContent = `${e.from === "human" ? "You" : "Orchestrator"} · ${new Date(e.ts).toLocaleString()}`;
-  const textEl = document.createElement("div");
-  // The "[attached image: <path>]" markers are for the orchestrator; here
-  // the images themselves are shown instead.
-  textEl.textContent = e.attachments?.length
-    ? e.text.replace(/\s*\[attached image: [^\]]+\]/g, "").replace(/^\(see the attached image\)$/, "")
-    : e.text;
-  entry.appendChild(timeEl);
-  entry.appendChild(textEl);
+  entry.className = "chat-log-entry" + (e.status === "pending" ? " pending" : "") + (lead ? " lead" : "");
+  if (!lead) {
+    const timeEl = document.createElement("div");
+    timeEl.className = "chat-log-time";
+    timeEl.textContent = `${e.from === "human" ? "You" : "Orchestrator"} · ${new Date(e.ts).toLocaleString()}`;
+    entry.appendChild(timeEl);
+  }
+  const editing = editingNote && editingNote.ts === e.ts && e.status === "pending";
+  if (editing) {
+    entry.appendChild(makeNoteEditor(e));
+  } else if (!lead) {
+    const textEl = document.createElement("div");
+    textEl.dir = "auto"; // Hebrew notes read right to left
+    textEl.textContent = noteDisplayText(e);
+    entry.appendChild(textEl);
+  }
   if (e.attachments?.length) {
     const images = document.createElement("div");
     images.className = "chat-log-images";
@@ -1860,7 +2067,7 @@ function makeChatLogEntry(e) {
     }
     entry.appendChild(images);
   }
-  if (e.from === "human") {
+  if (e.from === "human" && !(lead && e.status !== "pending")) { // an answered thread's header already says so
     const running = e.status === "pending" && inFlightNoteTs.has(e.ts);
     const statusRow = document.createElement("div");
     statusRow.className = "chat-log-status-row";
@@ -1881,7 +2088,9 @@ function makeChatLogEntry(e) {
       // While running, the blue status text above is already the "it's
       // running" signal — a second "Running…" on the button itself was
       // redundant (confirmed live, looked like two different things).
-      if (!running) {
+      if (editing) {
+        statusRow.append(...makeNoteEditorButtons(e));
+      } else if (!running) {
         const runBtn = document.createElement("button");
         runBtn.className = "chat-note-run-btn";
         runBtn.textContent = "▶ Run now";
@@ -1894,12 +2103,117 @@ function makeChatLogEntry(e) {
           sendRespond(`__ADDRESS_SINGLE_NOTE__:${line}`, runBtn);
         });
         statusRow.appendChild(runBtn);
+        const editBtn = document.createElement("button");
+        editBtn.className = "chat-note-edit-btn";
+        editBtn.textContent = "✎ Edit";
+        editBtn.addEventListener("click", () => {
+          editingNote = { ts: e.ts, draft: noteDisplayText(e), error: "" };
+          renderChatLog(lastChatLogData);
+        });
+        statusRow.appendChild(editBtn);
         statusRow.appendChild(makeNoteDeleteButton(e));
       }
     }
     entry.appendChild(statusRow);
   }
   return entry;
+}
+
+// The "[attached image: <path>]" markers are for the orchestrator; here
+// the images themselves are shown instead.
+function noteDisplayText(e) {
+  return e.attachments?.length
+    ? e.text.replace(/\s*\[attached image: [^\]]+\]/g, "").replace(/^\(see the attached image\)$/, "")
+    : e.text;
+}
+
+// A pending note being edited in place (POST /note/edit) — only before it
+// starts; the server refuses once "Run now" or a checkpoint has taken it.
+// The draft lives outside the DOM, and loadChatLog() skips its 5s redraw
+// while an edit is open, so the textarea keeps its caret and contents.
+let editingNote = null;
+
+function makeNoteEditor(e) {
+  const box = document.createElement("textarea");
+  box.className = "chat-note-edit-text";
+  box.value = editingNote.draft;
+  box.addEventListener("input", () => {
+    editingNote.draft = box.value;
+    autoGrowTextarea(box);
+  });
+  box.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      saveNoteEdit(e);
+    } else if (ev.key === "Escape") {
+      editingNote = null;
+      loadChatLog();
+    }
+  });
+  requestAnimationFrame(() => {
+    autoGrowTextarea(box);
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+  });
+  return box;
+}
+
+function makeNoteEditorButtons(e) {
+  const save = document.createElement("button");
+  save.className = "chat-note-edit-btn save";
+  save.textContent = editingNote.saving ? "Saving…" : "✓ Save";
+  save.disabled = !!editingNote.saving;
+  save.addEventListener("click", () => saveNoteEdit(e));
+  const cancel = document.createElement("button");
+  cancel.className = "chat-note-edit-btn";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => {
+    editingNote = null;
+    loadChatLog();
+  });
+  const parts = [save, cancel];
+  if (editingNote.error) {
+    const err = document.createElement("span");
+    err.className = "chat-note-edit-error";
+    err.textContent = editingNote.error;
+    parts.push(err);
+  }
+  return parts;
+}
+
+async function saveNoteEdit(e) {
+  if (!editingNote || editingNote.saving) return;
+  const text = editingNote.draft.trim();
+  if (!text && !e.attachments?.length) {
+    editingNote.error = "The note can't be empty — use ✕ Delete to remove it.";
+    renderChatLog(lastChatLogData);
+    return;
+  }
+  editingNote.saving = true;
+  editingNote.error = "";
+  renderChatLog(lastChatLogData);
+  try {
+    const res = await fetch("/note/edit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ts: e.ts, text }),
+    });
+    if (res.ok) {
+      editingNote = null;
+      return loadChatLog();
+    }
+    const data = await res.json().catch(() => ({}));
+    editingNote.error = data.error || `Server returned ${res.status}`;
+  } catch (err) {
+    editingNote.error = `Dashboard connection error: ${err.message}`;
+  }
+  editingNote.saving = false;
+  renderChatLog(lastChatLogData);
+}
+
+function autoGrowTextarea(box) {
+  box.style.height = "auto";
+  box.style.height = `${box.scrollHeight + 2}px`;
 }
 
 // Withdraws a pending note (POST /note/delete) — unlike "Run now", always
@@ -1956,6 +2270,105 @@ function makeNoteDeleteButton(e) {
 let showAddressedChat = false;
 let lastChatLogData = null;
 
+// The log as accordion items: each note with every reply to it, in order,
+// and each orchestrator message that answers no note on its own. A reply
+// names the notes it answers (`replyTo` — see markChatLogAddressed() in
+// task-builder.js); one answering several notes is shown under each. Logs
+// written before replies carried it: the first orchestrator message after
+// addressed notes is their reply, skipping the run's own notices (APKs
+// ready, a build failed, action needed...) — those open with an emoji or
+// "The ... build failed"; a reply never does. Confirmed live: without the
+// skip, "📱 Android APKs ready" was filed as the answer to a question.
+// Returns [{ key, lead, entries, status: "pending" | "addressed", question }].
+const RUN_NOTICE_RE = /^(?:\p{Extended_Pictographic}|The (?:Android APK|iOS) build failed)/u;
+function chatThreads(entries) {
+  const threads = [];
+  const byNote = new Map();
+  const firstLinked = entries.findIndex((e) => e.replyTo);
+  // Legacy: addressed notes still waiting for their reply — notes sent back
+  // to back share one; a note followed by notices and then another note got
+  // none, and doesn't take the next note's.
+  let unanswered = [];
+  let noticeSince = false;
+  entries.forEach((e, i) => {
+    if (e.from === "human") {
+      const t = { key: e.ts, lead: e, entries: [e], status: e.status, question: true };
+      byNote.set(e.ts, t);
+      threads.push(t);
+      if (noticeSince) unanswered = [];
+      noticeSince = false;
+      if (e.status !== "pending") unanswered.push(t);
+      return;
+    }
+    let answers = (e.replyTo || []).map((ts) => byNote.get(ts)).filter(Boolean);
+    if (!e.replyTo && (firstLinked === -1 || i < firstLinked)) {
+      if (RUN_NOTICE_RE.test(e.text)) noticeSince = true;
+      else { answers = unanswered; unanswered = []; }
+    }
+    if (answers.length) answers.forEach((t) => t.entries.push(e));
+    else threads.push({ key: e.ts, lead: e, entries: [e], status: "addressed", question: false });
+  });
+  return threads;
+}
+
+// Which accordion items are open, by key — kept across the 5s redraws.
+const openChatThreads = new Set();
+
+function makeChatThread(t) {
+  const editing = editingNote && t.lead.ts === editingNote.ts;
+  const open = openChatThreads.has(t.key) || editing;
+  const item = document.createElement("div");
+  item.className = "chat-thread" + (t.question ? " question" : "") + (open ? " open" : "");
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "chat-thread-head";
+  head.addEventListener("click", () => {
+    if (openChatThreads.has(t.key)) openChatThreads.delete(t.key);
+    else openChatThreads.add(t.key);
+    renderChatLog(lastChatLogData);
+  });
+  const meta = document.createElement("div");
+  meta.className = "chat-thread-meta";
+  const replies = t.entries.length - 1;
+  meta.append(`${open ? "▾" : "▸"} ${t.question ? "You" : "Orchestrator"} · ${new Date(t.lead.ts).toLocaleString()}${t.lead.editedAt ? " · edited" : ""}`);
+  if (t.question) {
+    const status = document.createElement("span");
+    const running = t.status === "pending" && inFlightNoteTs.has(t.lead.ts);
+    status.className = t.status === "pending" ? "pending" : "";
+    status.textContent = running ? " · ▶ Running…" : t.status === "pending" ? " · ⏳ Pending" : " · ✓ Addressed";
+    meta.append(status, replies ? ` · ${replies} ${replies === 1 ? "reply" : "replies"}` : "");
+  }
+  const title = document.createElement("div");
+  title.className = "chat-thread-title";
+  title.dir = "auto";
+  title.textContent = noteDisplayText(t.lead) || "(image)";
+  head.append(meta, title);
+  item.appendChild(head);
+  if (open) {
+    const body = document.createElement("div");
+    body.className = "chat-thread-body";
+    const lead = makeChatLogEntry(t.lead, { lead: true });
+    if (lead.childNodes.length) body.appendChild(lead);
+    for (const e of t.entries.slice(1)) body.appendChild(makeChatLogEntry(e));
+    if (body.childNodes.length) item.appendChild(body);
+  }
+  return item;
+}
+
+// ⤢ Expand: the Chat tab near full screen; Esc or the same button closes it.
+function setChatExpanded(expanded) {
+  document.getElementById("panel-chat").classList.toggle("expanded", expanded);
+  document.getElementById("chat-expand").textContent = expanded ? "✕ Close" : "⤢ Expand";
+}
+document.getElementById("chat-expand").addEventListener("click", () => {
+  setChatExpanded(!document.getElementById("panel-chat").classList.contains("expanded"));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !document.getElementById("panel-chat").classList.contains("expanded")) return;
+  if (e.target.closest?.(".chat-note-edit-text")) return; // Esc there cancels the edit
+  setChatExpanded(false);
+});
+
 function renderChatLog(data) {
   lastChatLogData = data;
   const log = document.getElementById("chat-log");
@@ -1972,50 +2385,53 @@ function renderChatLog(data) {
     const match = entries.find((e) => e.from === "human" && e.ts === ts);
     if (!match || match.status !== "pending") inFlightNoteTs.delete(ts);
   }
+  // This redraws every 5s (setInterval(loadChatLog)) — confirmed live,
+  // jumping to the end on each one made older replies impossible to read.
+  // Follow the end only when the reader is already there.
+  const prevScrollTop = log.scrollTop;
+  const wasAtBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   log.innerHTML = "";
   if (entries.length === 0) {
     empty.style.display = "";
   } else {
     empty.style.display = "none";
-    const pendingEntries = entries.filter((e) => e.from === "human" && e.status === "pending");
-    // The single most recent orchestrator message, if there is one, stays
-    // visible even though every OTHER orchestrator reply collapses into
-    // history — otherwise a fresh explanation (e.g. "this note's turn
-    // failed, here's why, re-queued") was getting buried behind "Show
-    // addressed history" exactly when it mattered most: right after
-    // clicking something and watching nothing visible happen. Confirmed
-    // live: every orchestrator entry, including one written seconds ago
-    // about a note that's STILL pending right above it, was equally hidden.
+    const threads = chatThreads(entries);
+    const pendingThreads = threads.filter((t) => t.status === "pending");
+    // The thread holding the most recent message stays visible even though
+    // every OTHER addressed one collapses into history — otherwise a fresh
+    // explanation (e.g. "this note's turn failed, here's why, re-queued") was
+    // getting buried behind "Show addressed history" exactly when it mattered
+    // most: right after clicking something and watching nothing visible
+    // happen. Confirmed live: an orchestrator entry written seconds ago,
+    // about a note STILL pending right above it, was hidden too.
     const lastEntry = entries[entries.length - 1];
-    const pinnedLatest = lastEntry && lastEntry.from === "orchestrator" ? lastEntry : null;
-    const addressedEntries = entries.filter((e) => !(e.from === "human" && e.status === "pending") && e !== pinnedLatest);
+    const latest = threads.filter((t) => t.status !== "pending" && t.entries.includes(lastEntry));
+    const historyThreads = threads.filter((t) => t.status !== "pending" && !latest.includes(t));
 
-    if (addressedEntries.length > 0) {
+    if (historyThreads.length > 0) {
       const toggle = document.createElement("button");
       toggle.id = "chat-history-toggle";
       toggle.type = "button";
       toggle.textContent = showAddressedChat
         ? "▾ Hide addressed history"
-        : `▸ Show addressed history (${addressedEntries.length})`;
+        : `▸ Show addressed history (${historyThreads.length})`;
       toggle.addEventListener("click", () => {
         showAddressedChat = !showAddressedChat;
         renderChatLog(lastChatLogData);
       });
       log.appendChild(toggle);
     }
-    if (showAddressedChat) {
-      for (const e of addressedEntries) log.appendChild(makeChatLogEntry(e));
+    for (const t of threads) {
+      if (showAddressedChat || !historyThreads.includes(t)) log.appendChild(makeChatThread(t));
     }
-    if (pinnedLatest) log.appendChild(makeChatLogEntry(pinnedLatest));
-    for (const e of pendingEntries) log.appendChild(makeChatLogEntry(e));
 
-    if (pendingEntries.length === 0 && !showAddressedChat && addressedEntries.length > 0) {
+    if (pendingThreads.length === 0 && !showAddressedChat && historyThreads.length > 0) {
       const allClear = document.createElement("div");
       allClear.id = "chat-empty";
       allClear.textContent = "Nothing pending — everything sent so far has been addressed.";
       log.appendChild(allClear);
     }
-    log.scrollTop = log.scrollHeight;
+    log.scrollTop = wasAtBottom ? log.scrollHeight : prevScrollTop;
   }
   const pendingCount = (data && data.pendingCount) || 0;
   if (pendingCount > 0) {
@@ -2069,6 +2485,7 @@ async function loadChatLog() {
   try {
     const res = await fetch("/chat-log.json", { cache: "no-store" });
     const data = await res.json();
+    if (editingNote) return; // see makeNoteEditor() — a redraw would reset the open editor
     renderChatLog(data);
   } catch (e) {
     // Silent — the next poll tick will retry; a transient fetch failure
@@ -2169,6 +2586,7 @@ async function sendChat() {
     });
     if (res.ok) {
       input.value = "";
+      autoGrowTextarea(input);
       chatImages.forEach((item) => URL.revokeObjectURL(item.url));
       chatImages.length = 0;
       renderChatImages();
@@ -2186,9 +2604,14 @@ async function sendChat() {
   }
 }
 document.getElementById("chat-send").addEventListener("click", sendChat);
+// Enter sends; Shift+Enter falls through to the textarea's own new line.
 document.getElementById("chat-text").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") sendChat();
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendChat();
+  }
 });
+document.getElementById("chat-text").addEventListener("input", (e) => autoGrowTextarea(e.target));
 loadChatLog();
 
 // Matches reviewPlanUntilApproved()'s exact prompt text in task-builder.js
@@ -2512,8 +2935,130 @@ document.querySelectorAll(".right-tab").forEach((btn) => {
     // just finished writing shows up without needing a page reload.
     if (btn.id === "tab-reports") loadReportList();
     if (btn.id === "tab-plan") loadPlanList();
+    if (btn.id === "tab-datamodel") loadDataModel();
   });
 });
+
+// Data Model tab: docs/data-model.md as a page, its Mermaid erDiagram drawn
+// — the schema the human approved at setup and agents keep current.
+// Confirmed live: the dashboard had no way to see it at all. marked +
+// mermaid load from the CDN on first open only.
+const DATA_MODEL_URL = "/docs/data-model.md";
+let dataModelLibs = null;
+function loadDataModelLibs() {
+  const script = (src) => new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error(`couldn't load ${src}`));
+    document.head.appendChild(s);
+  });
+  dataModelLibs ??= Promise.all([
+    script("https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"),
+    script("https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"),
+  ]).then(() => window.mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" }))
+    .catch((e) => { dataModelLibs = null; throw e; });
+  return dataModelLibs;
+}
+async function loadDataModel() {
+  const box = document.getElementById("datamodel-content");
+  box.textContent = "Loading…";
+  try {
+    const res = await fetch(DATA_MODEL_URL, { cache: "no-store" });
+    if (!res.ok) { box.textContent = "No data model yet — docs/data-model.md is written during setup."; return; }
+    const md = await res.text();
+    await loadDataModelLibs();
+    // The template's own instruction comment isn't content. (Built from parts:
+    // a literal comment-open sequence inside <script> trips the HTML parser.)
+    const htmlComment = new RegExp("<" + "!--[\\s\\S]*?--" + ">", "g");
+    box.innerHTML = window.marked.parse(md.replace(htmlComment, ""));
+    // "# Fit Plus — Data Model" → "Data Model": the project name is already
+    // everywhere else on the dashboard.
+    const title = box.querySelector(":scope > h1");
+    if (title) title.textContent = title.textContent.replace(/^.*?\s[—–-]\s(?=.*data model)/i, "");
+    dataModelSources = [];
+    const diagrams = [...box.querySelectorAll("pre > code.language-mermaid")].map((code) => {
+      const div = document.createElement("div");
+      div.className = "mermaid";
+      div.textContent = code.textContent;
+      dataModelSources.push(code.textContent); // the expanded view draws its own copy from these
+      code.parentElement.replaceWith(div);
+      return div;
+    });
+    if (diagrams.length) await window.mermaid.run({ nodes: diagrams, suppressErrors: true });
+    document.getElementById("datamodel-expand").disabled = !box.querySelector(".mermaid svg");
+  } catch (e) {
+    box.textContent = `Couldn't show the data model: ${e.message}`;
+  }
+}
+document.getElementById("datamodel-refresh").addEventListener("click", loadDataModel);
+
+// Expanded view — the diagram drawn again in a near-fullscreen window,
+// zoomable. Drawn fresh (mermaid.render, unique ids), never a copy of the
+// panel's SVG: a copy duplicates Mermaid's internal marker ids, so the
+// relationship arrowheads resolved to the original and vanished in the copy.
+// Zoom sets the SVG's real size (from its viewBox), so it stays sharp at any
+// level, and the window scrolls when it's bigger than the view.
+let dataModelSources = [];
+const dataModelZoomOverlay = document.getElementById("datamodel-zoom-overlay");
+const dataModelZoomBody = document.getElementById("datamodel-zoom-body");
+let dataModelZoom = 1;
+function applyDataModelZoom() {
+  dataModelZoomBody.querySelectorAll("svg").forEach((svg) => {
+    const vb = svg.viewBox.baseVal;
+    if (!vb || !vb.width) return;
+    svg.style.maxWidth = "none";
+    svg.style.width = `${vb.width * dataModelZoom}px`;
+    svg.style.height = `${vb.height * dataModelZoom}px`;
+  });
+  document.getElementById("datamodel-zoom-level").textContent = `${Math.round(dataModelZoom * 100)}%`;
+}
+function fitDataModelZoom() {
+  const vb = dataModelZoomBody.querySelector("svg")?.viewBox.baseVal;
+  if (!vb || !vb.width) return;
+  const fit = Math.min((dataModelZoomBody.clientWidth - 48) / vb.width, (dataModelZoomBody.clientHeight - 48) / vb.height);
+  dataModelZoom = Math.max(0.25, Math.min(4, fit));
+  applyDataModelZoom();
+}
+function closeDataModelZoom() {
+  dataModelZoomOverlay.classList.remove("active");
+  dataModelZoomBody.innerHTML = "";
+}
+document.getElementById("datamodel-expand").addEventListener("click", async () => {
+  if (!dataModelSources.length) return;
+  dataModelZoomBody.innerHTML = "";
+  dataModelZoomOverlay.classList.add("active");
+  for (const [i, src] of dataModelSources.entries()) {
+    try {
+      const { svg } = await window.mermaid.render(`datamodel-zoom-${Date.now()}-${i}`, src);
+      const holder = document.createElement("div");
+      holder.innerHTML = svg;
+      holder.querySelector("svg")?.removeAttribute("style");
+      dataModelZoomBody.appendChild(holder);
+    } catch (e) {
+      dataModelZoomBody.textContent = `Couldn't draw the diagram: ${e.message}`;
+    }
+  }
+  fitDataModelZoom(); // after it's visible, so the window has a size to fit
+});
+document.getElementById("datamodel-zoom-in").addEventListener("click", () => { dataModelZoom = Math.min(4, dataModelZoom * 1.25); applyDataModelZoom(); });
+document.getElementById("datamodel-zoom-out").addEventListener("click", () => { dataModelZoom = Math.max(0.25, dataModelZoom / 1.25); applyDataModelZoom(); });
+document.getElementById("datamodel-zoom-fit").addEventListener("click", fitDataModelZoom);
+document.getElementById("datamodel-zoom-close-btn").addEventListener("click", closeDataModelZoom);
+dataModelZoomOverlay.addEventListener("click", (e) => { if (e.target === dataModelZoomOverlay) closeDataModelZoom(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && dataModelZoomOverlay.classList.contains("active")) closeDataModelZoom();
+});
+// The tab appears once the file exists (it's written during setup, but a
+// project may predate it) — checked now and every 30s.
+async function checkDataModelTab() {
+  try {
+    const res = await fetch(DATA_MODEL_URL, { cache: "no-store" });
+    document.getElementById("tab-datamodel").style.display = res.ok ? "" : "none";
+  } catch {}
+}
+checkDataModelTab();
+setInterval(checkDataModelTab, 30000);
 
 // PRD + task plan files were already readable via /docs/** and the new
 // /plan/** static route (see startDashboardServer() in task-builder.js),
@@ -2785,6 +3330,14 @@ let BY_KEY = Object.fromEntries([CENTER, ...AGENTS].map((a) => [a.key, a]));
 // with 5+ backend services will need this re-checked for overlap, since the
 // satellites would start wrapping back around toward the primary ring.
 const SATELLITE_ANGLE_STEP = 80;
+// The whole fan never covers more than ~74% of the circle around the hub —
+// the open quarter faces the orchestrator. Confirmed live: 5 services at the
+// full 80° step spanned 320°, and the end badges sat on top of the
+// orchestrator. Past 4 services the step shrinks to fit instead.
+const SATELLITE_MAX_SPAN = 265;
+function satelliteAngleStep(count) {
+  return count > 1 ? Math.min(SATELLITE_ANGLE_STEP, SATELLITE_MAX_SPAN / (count - 1)) : 0;
+}
 
 // 13 generic backend-service portrait variants, assigned one-per-service
 // (see initDashboard() below) so a project with several services doesn't
@@ -2821,7 +3374,7 @@ async function initDashboard() {
   const shuffledPortraits = shuffle(MICRO_SERVICE_PORTRAITS);
   BACKEND_SERVICES = services.map((key, i, arr) => ({
     key,
-    angleOffset: (i - (arr.length - 1) / 2) * SATELLITE_ANGLE_STEP,
+    angleOffset: (i - (arr.length - 1) / 2) * satelliteAngleStep(arr.length),
     name: key,
     ringLabel: serviceRingLabel(key),
     img: shuffledPortraits[i % shuffledPortraits.length],
@@ -3011,6 +3564,60 @@ const renderIosMenu = makeBuildMenu({
   ],
 });
 
+// The divider between the agent graph and the right panel — drag to give
+// either side more room (25%–80% of the window), double-click for 50/50.
+// The width is remembered in this browser (a per-viewer convenience).
+(() => {
+  const splitter = document.getElementById("splitter");
+  const KEY = "agentHub.leftWidthPct";
+  const setPct = (pct) => {
+    const clamped = Math.min(80, Math.max(25, pct));
+    document.documentElement.style.setProperty("--left-w", `${clamped}vw`);
+    return clamped;
+  };
+  let saved = null;
+  try { saved = Number(localStorage.getItem(KEY)) || null; } catch {}
+  if (saved) setPct(saved);
+  let pct = saved || 50;
+  splitter.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    splitter.setPointerCapture(e.pointerId);
+    document.body.classList.add("splitter-dragging");
+  });
+  splitter.addEventListener("pointermove", (e) => {
+    if (!document.body.classList.contains("splitter-dragging")) return;
+    pct = setPct((e.clientX / window.innerWidth) * 100);
+  });
+  const stop = () => {
+    if (!document.body.classList.contains("splitter-dragging")) return;
+    document.body.classList.remove("splitter-dragging");
+    try { localStorage.setItem(KEY, String(pct)); } catch {}
+  };
+  splitter.addEventListener("pointerup", stop);
+  splitter.addEventListener("pointercancel", stop);
+  splitter.addEventListener("dblclick", () => {
+    pct = setPct(50);
+    try { localStorage.removeItem(KEY); } catch {}
+  });
+})();
+
+// The tab icon: a hub with its agents. While the orchestrator waits for the
+// human, it gets a red dot — visible from the tab bar, among many tabs.
+const FAVICON_SVG = (waiting) => `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>
+  <rect width='64' height='64' rx='14' fill='#16161d'/>
+  <path d='M32 32L15 15M32 32L49 15M32 32L15 49M32 32L49 49' stroke='#f0b429' stroke-width='4' stroke-linecap='round' opacity='.85'/>
+  <circle cx='32' cy='32' r='10' fill='#f0b429'/>
+  <g fill='#e6e6ec'><circle cx='15' cy='15' r='6'/><circle cx='49' cy='15' r='6'/><circle cx='15' cy='49' r='6'/><circle cx='49' cy='49' r='6'/></g>
+  ${waiting ? "<circle cx='50' cy='14' r='12' fill='#ef4444' stroke='#16161d' stroke-width='3'/>" : ""}
+</svg>`;
+let faviconWaiting = null;
+function setFavicon(waiting) {
+  if (waiting === faviconWaiting) return;
+  faviconWaiting = waiting;
+  document.getElementById("favicon").href = `data:image/svg+xml,${encodeURIComponent(FAVICON_SVG(waiting))}`;
+}
+setFavicon(false);
+
 async function poll() {
   const dot = document.getElementById("dot");
   initDesignMockups(); // fire and forget — cheap no-op once the file list stops changing
@@ -3030,7 +3637,7 @@ async function poll() {
     renderIosMenu(data.iosApp);
 
     // Just the model name(s) — the glowing node already says which agent.
-    // In parallel, each distinct model once: "claude-sonnet-5 · claude-opus-5".
+    // In parallel, each distinct model once: "claude-sonnet-5-5 · claude-opus-5-5".
     const models = [...new Set((data.runningModels || []).map((r) => r.model).filter(Boolean))];
     document.getElementById("running-model-badge").textContent = models.join(" · ");
 
@@ -3093,8 +3700,23 @@ async function poll() {
     // up for as long as task-builder.js reports this field, i.e. until the human
     // actually responds and the retry begins (see blockAndRetry() in
     // task-builder.js).
-    document.getElementById("session-limit-banner").textContent =
-      data.sessionLimit && data.sessionLimit.resetsAt ? `⏳ Session limit hit — resets ${data.sessionLimit.resetsAt}` : "";
+    // The switch decides whether task-builder.js answers the wait on its own
+    // once the limit resets; Continue (in the respond box below) works either
+    // way, e.g. after switching account.
+    const limit = data.sessionLimit;
+    document.getElementById("session-limit-banner").hidden = !limit;
+    if (limit) {
+      document.getElementById("session-limit-text").textContent =
+        `⏳ ${limit.limitName ? limit.limitName[0].toUpperCase() + limit.limitName.slice(1) : "Usage"} limit hit${limit.resetsAt ? ` — resets ${limit.resetsAt}` : ""}`;
+      const toggle = document.getElementById("auto-resume-toggle");
+      if (!autoResumeSaving) toggle.checked = data.autoResumeAfterLimit !== false;
+      toggle.disabled = !limit.resumeAt;
+      document.getElementById("auto-resume-note").textContent = !limit.resumeAt
+        ? "No reset time to wait for — press Continue once the limit has reset."
+        : toggle.checked
+          ? `Resumes ${new Date(limit.resumeAt).toDateString() === new Date().toDateString() ? "at" : "on"} ${new Date(limit.resumeAt).toLocaleString([], { ...(new Date(limit.resumeAt).toDateString() === new Date().toDateString() ? {} : { weekday: "short", month: "short", day: "numeric" }), hour: "2-digit", minute: "2-digit" })} — or press Continue sooner.`
+          : "Off — press Continue once the limit has reset.";
+    }
 
     // "Waiting for you" box — lets a human answer task-builder.js's blocking
     // terminal prompt (session-limit retry, design-review APPROVED/feedback,
@@ -3105,6 +3727,7 @@ async function poll() {
     const respondBox = document.getElementById("respond-box");
     const respondPrompt = document.getElementById("respond-prompt");
     document.getElementById("awaiting-input-banner").classList.toggle("active", !!data.awaitingInput);
+    setFavicon(Boolean(data.awaitingInput));
     if (data.awaitingInput) {
       respondBox.classList.add("active");
       // Note actions only where this question actually handles them (see
@@ -3235,6 +3858,19 @@ async function poll() {
   }
 }
 
+// activeMs is missing on entries written before it was recorded — shown as a
+// dash rather than a guess.
+function formatActiveTime(ms) {
+  if (ms == null) return "–";
+  const totalS = Math.round(ms / 1000);
+  const h = Math.floor(totalS / 3600);
+  const m = Math.floor((totalS % 3600) / 60);
+  const s = totalS % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 function renderHistory(fullHistory) {
   // Total is summed over the FULL history, not just the 30 rows the table
   // actually shows below — otherwise the total would silently under-report
@@ -3248,12 +3884,13 @@ function renderHistory(fullHistory) {
   const history = fullHistory.slice(-30).reverse();
   const tbody = document.getElementById("history-tbody");
   if (!history.length) {
-    tbody.innerHTML = '<tr><td colspan="2" id="history-empty">No completed tasks yet</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="3" id="history-empty">No completed tasks yet</td></tr>';
     return;
   }
   tbody.innerHTML = history.map((h) => `
     <tr>
       <td title="${h.task}">${h.task}</td>
+      <td>${formatActiveTime(h.activeMs)}</td>
       <td>${h.totalCostUsd.toFixed(4)}</td>
     </tr>
   `).join("");

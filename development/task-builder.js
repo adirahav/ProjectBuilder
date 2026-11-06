@@ -41,6 +41,7 @@ import { createSocket } from "dgram"
 import { createRequire } from "module"
 import { createInterface } from "readline"
 import { fileURLToPath, pathToFileURL } from "url"
+import { FIGMA_CACHE_DIR, figmaCacheUsable, figmaNodeCached, figmaNodeIdsFromUrl, readFigmaManifest, recordFigmaBuild, syncFigmaCache } from "./figma-cache.js"
 
 // PACKAGE_DIR holds this package's own engine files (dashboard, launcher,
 // default model config); __projectRoot is the project being built — passed
@@ -71,19 +72,19 @@ dotenv.config({ path: `.env.${process.env.NODE_ENV || "development"}` })
 const MODEL_CONFIG_PATH = "model-config.json"
 const DEFAULT_MODEL_CONFIG_PATH = join(PACKAGE_DIR, "model-config.json")
 const DEFAULT_MODEL_FOR = {
-  planning: "claude-sonnet-5",
-  "planning-revise": "claude-sonnet-5",
-  designer: "claude-opus-5",
-  frontend: "claude-opus-5",
-  qa: "claude-sonnet-5",
-  security: "claude-sonnet-5",
+  planning: "claude-opus-5-5",
+  "planning-revise": "claude-sonnet-5-5",
+  designer: "claude-opus-5-5",
+  frontend: "claude-opus-5-5",
+  qa: "claude-sonnet-5-5",
+  security: "claude-sonnet-5-5",
   // The whole-codebase audit after each backlog round (runSecurityAudit()) —
   // rare and wide, so the strongest model.
-  "security-audit": "claude-opus-5",
-  "orchestrator-chat": "claude-sonnet-5",
+  "security-audit": "claude-opus-5-5",
+  "orchestrator-chat": "claude-sonnet-5-5",
   // Decides which agent owns each verification finding — a short
   // classification call, not real work; see routeFindings().
-  "finding-router": "claude-haiku-4-5-20251001",
+  "finding-router": "claude-haiku-5-5",
 }
 // Called on every modelFor() invocation (see below) — no logging in the
 // catch here, unlike a one-time startup read, since a genuinely missing/
@@ -246,6 +247,14 @@ function getCreateBranchPerTask() {
   return loadOrchestratorConfig().createBranchPerTask !== false
 }
 
+// At a session limit, resume on our own once it resets instead of waiting
+// for Continue. On unless turned off — the dashboard's switch next to the
+// session-limit banner writes it; re-read on every check, so flipping it
+// mid-wait takes effect for that same wait.
+function getAutoResumeAfterLimit() {
+  return loadOrchestratorConfig().autoResumeAfterLimit !== false
+}
+
 // Separate from AUTO_APPROVE_PLANS too — the Designer agent's output is a
 // one-time, project-wide visual decision every screen built afterward has to
 // match, not a per-task thing. False (always ask) unless explicitly turned
@@ -348,15 +357,25 @@ let ALL_AGENT_KEYS = coreAgentKeys(BACKEND_SERVICE_KEYS)
 // ─── Figma access ───────────────────────────────────────────────────────────
 // The Figma token (a personal access token, `figd_...`) lives in its own
 // gitignored local env file — not .setup-secrets.json, which adoptSetupSecrets()
-// empties into the backend's shared env and deletes — and reaches the Figma
-// MCP server only as FIGMA_API_KEY in each agent's environment. The MCP
-// config agents get (--mcp-config) holds no secret, and is passed explicitly
-// because a project's own .mcp.json servers need an interactive approval a
-// headless agent can never give. Filename built, not spelled out — same
-// reason as localEnvPath().
+// empties into the backend's shared env and deletes. Filename built, not
+// spelled out — same reason as localEnvPath().
+// Only the orchestrator uses it, to keep the local design cache in step (see
+// figma-cache.js); agents read the cache and never call Figma. Confirmed live:
+// agents reading through the Figma MCP server used up a Starter plan's 20
+// content calls a month, and the next task was blocked for two days.
 const FIGMA_ENV_PATH = ["", "env", "figma"].join(".")
-const FIGMA_MCP_CONFIG_PATH = "docs/task-state/figma-mcp.json"
+const FIGMA_MCP_CONFIG_PATH = "docs/task-state/figma-mcp.json" // older versions' agent MCP config — removed on start
+const FIGMA_REFRESH_FLAG = "docs/task-state/figma-refresh-requested" // the dashboard's 🎨 Refresh Design
+const BUILT_WITHOUT_FIGMA_PATH = "docs/design/built-without-figma.md"
 let figmaApiKey = null
+// When the design can't be read and there's no cache, the human picks a way
+// around it for the rest of the run: "files" (screens they exported into
+// design-source/) or "self" (agents design per style-rules). Cleared as soon
+// as the cache is usable again.
+let figmaFallback = null
+let figmaCacheState = null // the last syncFigmaCache() result
+let lastFigmaSyncAt = 0
+let figmaScopeWarned = false
 
 function figmaTargeted() {
   return orchestratorConfig.designSource === "FIGMA"
@@ -379,18 +398,141 @@ function figmaFileKeyFromUrl(url) {
   return m ? m[1] : null
 }
 
-// "ok" / "bad-token" / "no-file" / "unreachable" — a real REST call, so a
-// wrong token or a file the token's account can't open is caught here, not
-// by every agent quietly designing without the file.
-async function checkFigmaAccess(token, fileKey) {
-  try {
-    const res = await fetch(`https://api.figma.com/v1/files/${fileKey}?depth=1`, { headers: { "X-Figma-Token": token } })
-    if (res.ok) return "ok"
-    if (res.status === 403) return "bad-token"
-    if (res.status === 404) return "no-file"
-    return "unreachable"
-  } catch {
-    return "unreachable"
+const FIGMA_TOKEN_HELP = `Figma → Settings → Security → Personal access tokens, with read access to "File content" and "File metadata"`
+
+function figmaRetryTime(error) {
+  return error?.retryAfterSec ? new Date(Date.now() + error.retryAfterSec * 1000).toLocaleString() : null
+}
+
+function describeFigmaError(error) {
+  if (!error) return "unknown error"
+  if (error.kind === "rate-limited") {
+    const at = figmaRetryTime(error)
+    return `Figma's API quota for this token is used up${at ? ` until about ${at}` : ""} (a Starter plan with a View/Collab seat allows 20 content calls a month)`
+  }
+  if (error.kind === "bad-token") return "Figma rejected the token (invalid or expired)"
+  if (error.kind === "forbidden") return `the token doesn't have read access to "File content"`
+  if (error.kind === "no-file") return `the token can't open ${figmaUrl()}`
+  if (error.kind === "unreachable") return `couldn't reach the Figma API (${error.message})`
+  return `Figma API error ${error.status}${error.message ? `: ${error.message}` : ""}`
+}
+
+function saveFigmaToken(token) {
+  if (token === readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY) return
+  writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${token}\n`, "utf-8")
+  log(`Saved the Figma token to ${FIGMA_ENV_PATH} (gitignored).`)
+}
+
+function consumeFigmaRefreshRequest() {
+  if (!existsSync(FIGMA_REFRESH_FLAG)) return false
+  rmSync(FIGMA_REFRESH_FLAG, { force: true })
+  log("Refreshing the Figma design, as requested from the dashboard.")
+  return true
+}
+
+// Brings the design cache in step with the Figma file and says what happened.
+// Returns "bad-token" / "no-file" only when there's no cache AND the token or
+// link is what's wrong (the caller asks for a new token); every other outcome
+// is handled here — including, with nothing to build from, asking the human.
+async function refreshFigmaCache(token, { force = false } = {}) {
+  const url = figmaUrl()
+  const result = await syncFigmaCache({ token, fileKey: figmaFileKeyFromUrl(url), url, force })
+  figmaCacheState = result
+  lastFigmaSyncAt = Date.now()
+  const m = result.manifest
+  const when = (iso) => new Date(iso).toLocaleString()
+  if (result.status === "updated" || result.status === "fresh") {
+    if (figmaFallback) log("The Figma design is readable again — agents build from it from now on.")
+    figmaFallback = null
+  }
+  if (result.status === "updated") {
+    const what = [result.changed.join(", "), result.removed?.length ? `removed: ${result.removed.map((s) => s.name).join(", ")}` : ""].filter(Boolean).join("; ")
+    log(`Figma design cache updated to version ${m.version}: ${what} — ${m.screens.length} screen(s) in ${FIGMA_CACHE_DIR}/.`)
+    if (result.error) warn(`Some renders couldn't be fetched (${describeFigmaError(result.error)}) — agents build those screens from the outline; tried again after ${when(m.renderRetryAt)}.`)
+    // Confirmed live: a redesigned screen made as a new frame outside the
+    // linked node dropped the built one from the cache, and nothing said so.
+    const gone = new Set((result.removed || []).map((s) => s.id))
+    const orphaned = (m.builds || []).flatMap((b) => b.screens.filter((s) => gone.has(s.id)).map((s) => `"${s.name}" (${b.task})`))
+    if (orphaned.length) warn(`Built screen(s) no longer in the linked Figma frame: ${orphaned.join(", ")}. If the design moved to a new frame, send its Figma link in a note — it's added to the cache and the screen rebuilt from it.`)
+  } else if (result.status === "fresh") {
+    log(`Figma design unchanged — using the cache from ${when(m.fetchedAt)} (${m.screens.length} screens).`)
+    if (result.rendered?.length) log(`Fetched the render${result.rendered.length > 1 ? "s" : ""} that failed before: ${result.rendered.join(", ")}.`)
+    const unrendered = m.screens.filter((s) => !s.png).length
+    if (result.error && unrendered) warn(`${unrendered} screen(s) still have no render (${describeFigmaError(result.error)}) — agents build those from the outline; tried again after ${when(m.renderRetryAt)}.`)
+  } else if (result.status === "stale") {
+    if (result.error?.kind === "bad-token") {
+      warn(`Figma rejected the token (invalid or expired) — using the cache from ${when(m.fetchedAt)}. Put a new token in ${FIGMA_ENV_PATH} (FIGMA_API_KEY=...) so design changes are picked up again.`)
+    } else if (force) {
+      warn(`Couldn't refresh the Figma design (${describeFigmaError(result.error)}) — using the cache from ${when(m.fetchedAt)}.`)
+    } else if (result.error?.kind === "forbidden") {
+      // The version check needs the "File metadata" scope, which tokens made
+      // before it was asked for don't have.
+      if (!figmaScopeWarned) warn(`The Figma token can't read file metadata, so design changes aren't picked up automatically — add read access to "File metadata" to the token, or press 🎨 Refresh Design on the dashboard after changing the design. Using the cache from ${when(m.fetchedAt)}.`)
+      figmaScopeWarned = true
+    } else {
+      warn(`Couldn't check whether the Figma design changed (${describeFigmaError(result.error)}) — using the cache from ${when(m.fetchedAt)}.`)
+    }
+  } else {
+    if (result.error?.kind === "bad-token" || result.error?.kind === "forbidden") return "bad-token"
+    if (result.error?.kind === "no-file") return "no-file"
+    await chooseFigmaFallback(result.error)
+  }
+  return null
+}
+
+// Nothing to build from: no cache, and the design can't be fetched. Asked
+// once per run — the answer holds until the cache is usable again.
+async function chooseFigmaFallback(error) {
+  if (figmaFallback) return
+  const why = describeFigmaError(error)
+  const retryAt = figmaRetryTime(error)
+  emitEvent("attention-needed", "orchestrator", "The Figma design can't be read — your decision is needed")
+  for (;;) {
+    const answer = (await askUserInput(
+      `The agents build from the Figma design, but there's no local copy of it yet and it can't be fetched: ${why}.\nWhat now? (t = use a different Figma token / e = I'll put exported screens in design-source/ / d = agents design without Figma for now / s = stop the run): `,
+      { choices: [
+        { label: "Use a different Figma token", value: "t" },
+        { label: "I'll put exported screens in design-source/", value: "e" },
+        { label: "Agents design without Figma for now", value: "d" },
+        { label: retryAt ? `Stop — I'll run again after ${retryAt}` : "Stop the run", value: "s" },
+      ] },
+    )).trim()
+    const choice = /^figd_\S+$/.test(answer) ? "t" : answer.toLowerCase()[0]
+    if (choice === "t") {
+      const token = /^figd_\S+$/.test(answer) ? answer : (await askUserInput(`Paste the Figma personal access token (${FIGMA_TOKEN_HELP}). A token from the same account usually shares the same quota: `)).trim()
+      if (!/^figd_\S+$/.test(token)) {
+        warn("That isn't a Figma token (they start with figd_).")
+        continue
+      }
+      const result = await syncFigmaCache({ token, fileKey: figmaFileKeyFromUrl(figmaUrl()), url: figmaUrl(), force: true })
+      if (result.status === "updated" || result.status === "fresh") {
+        figmaCacheState = result
+        figmaApiKey = token
+        saveFigmaToken(token)
+        log(`Figma design fetched with the new token — ${result.manifest.screens.length} screen(s) in ${FIGMA_CACHE_DIR}/.`)
+        return
+      }
+      warn(`That token didn't work either: ${describeFigmaError(result.error)}.`)
+      continue
+    }
+    if (choice === "e") {
+      const files = existsSync("design-source") ? readdirSync("design-source") : []
+      if (!files.length) {
+        warn("design-source/ is empty — put the exported screens (PNG, SVG or HTML) there first, then choose this again.")
+        continue
+      }
+      figmaFallback = "files"
+      log(`Building from the screens in design-source/ (${files.length} file(s)) for the rest of this run.`)
+      return
+    }
+    if (choice === "d") {
+      figmaFallback = "self"
+      warn(`Agents design the UI themselves for the rest of this run — each such task is listed in ${BUILT_WITHOUT_FIGMA_PATH}, to align with Figma later.`)
+      return
+    }
+    if (choice === "s") {
+      await abortRun(`Stopped: the Figma design can't be read (${why}).${retryAt ? ` Run again after ${retryAt}.` : ""}`)
+    }
   }
 }
 
@@ -402,39 +544,105 @@ async function ensureFigmaAccess() {
     await abortRun("The design source is Figma, but orchestrator.config.json has no valid figmaUrl (https://www.figma.com/design/...). Add it and start again.")
     return
   }
+  rmSync(FIGMA_MCP_CONFIG_PATH, { force: true })
   let token = readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY || ""
   for (let attempt = 0; ; attempt++) {
-    const result = token ? await checkFigmaAccess(token, fileKey) : "bad-token"
-    if (result === "ok") break
-    if (result === "unreachable") {
-      warn("Couldn't reach the Figma API to check the token — continuing; agents will report it if they can't read the design.")
-      break
-    }
+    figmaApiKey = token || null
+    const problem = token ? await refreshFigmaCache(token, { force: consumeFigmaRefreshRequest() }) : "bad-token"
+    if (!problem) break
     if (attempt === 3) {
       await abortRun("Couldn't get access to the Figma file. Without it the agents can't build from the design — fix the token or link and start again.")
       return
     }
     const why = !token
       ? "No Figma token is set for this project."
-      : result === "no-file"
+      : problem === "no-file"
         ? `The Figma token works, but it can't open ${url} — check the link, or use a token from an account that has access to that file.`
-        : "The Figma token was rejected."
-    token = (await askUserInput(`${why} Paste a Figma personal access token (Figma → Settings → Security → Personal access tokens, with "File content" read access): `)).trim()
+        : `The Figma token was rejected — it's invalid or expired, or doesn't have read access to "File content".`
+    const answer = (await askUserInput(`${why} Paste a Figma personal access token (${FIGMA_TOKEN_HELP}) — or put it in ${FIGMA_ENV_PATH} as FIGMA_API_KEY=... and press Send: `)).trim()
+    // Anything that isn't a token itself — confirmed live: "i change to key
+    // with file content read access" was taken as the token — means "I fixed
+    // the file": re-read it instead.
+    token = /^figd_\S+$/.test(answer) ? answer : (readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY || "").trim()
   }
-  if (token !== readEnvFile(FIGMA_ENV_PATH).FIGMA_API_KEY) {
-    writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${token}\n`, "utf-8")
-    log(`Saved the Figma token to ${FIGMA_ENV_PATH} (gitignored).`)
+  // chooseFigmaFallback() may have switched to a different token.
+  if (figmaApiKey) saveFigmaToken(figmaApiKey)
+}
+
+// A note can link a Figma frame the cache doesn't hold (confirmed live: a
+// redesign made as a new frame outside the configured node). Without this,
+// the orchestrator had no way to see it and answered "no Figma access".
+// Adds such frames to figmaUrl's node-id list and refreshes; returns what the
+// note-addressing turn should be told about them ("" when nothing to say).
+let figmaImageRequest = null // set by pullFigmaLinksIntoCache(), posted after the note's reply
+async function pullFigmaLinksIntoCache(text) {
+  figmaImageRequest = null
+  if (!figmaTargeted()) return ""
+  const links = String(text).match(/https?:\/\/(?:www\.)?figma\.com\/[^\s"'<>)]+/g) || []
+  if (!links.length) return ""
+  const url = figmaUrl()
+  const fileKey = figmaFileKeyFromUrl(url)
+  const otherFile = links.find((l) => figmaFileKeyFromUrl(l) !== fileKey)
+  if (otherFile) return `The note links ${otherFile}, a different Figma file from the project's (${url}) — only the project's file is cached. Ask the human to move the design into the project's file, or to change figmaUrl in ${ORCHESTRATOR_CONFIG_PATH}.`
+  const missing = [...new Set(links.flatMap(figmaNodeIdsFromUrl))].filter((id) => !figmaNodeCached(id))
+  if (!missing.length) return `The Figma frame(s) the note links are already in ${FIGMA_CACHE_DIR}/ — find them in its index.md.`
+  // Confirmed live: with the API quota used up, the orchestrator only logged
+  // the blocker and waited — the human never heard there was a way around it.
+  const cantFetch = (why, retryAt) => {
+    const attached = /\[attached image: /.test(text)
+    // Confirmed live: said only inside a long reply, the request went unseen —
+    // runNoteAddressingTurn() also posts it as its own chat entry.
+    if (!attached) figmaImageRequest = `🎨 The Figma frame you linked (${missing.join(", ")}) can't be fetched right now: ${why}. To fix the screen now: in Figma, select the frame → Export → PNG (an export doesn't use the API quota), then attach the image to a new note here${retryAt ? ` — or send the link again after ${retryAt}` : ""}.`
+    return [
+      `The note links Figma frame(s) ${missing.join(", ")} that aren't in ${FIGMA_CACHE_DIR}/, and they can't be fetched: ${why}.`,
+      attached
+        ? `The human attached screenshot(s) to the note — treat them as that frame's design and build from them now (exact copy and layout from the image; colors, typography and spacing consistent with the cached screens).`
+        : `Don't guess the design. The human is asked separately to export the frame as a PNG and attach it to a new note — say in one line that the design change waits for that image, and do the note's other parts as usual.`,
+    ].join(" ")
   }
-  figmaApiKey = token
-  // npx is a .cmd shim on Windows — a stdio MCP server has to go through cmd.
-  const server = process.platform === "win32"
-    ? { command: "cmd", args: ["/c", "npx", "-y", "figma-developer-mcp", "--stdio"] }
-    : { command: "npx", args: ["-y", "figma-developer-mcp", "--stdio"] }
-  mkdirSync(dirname(FIGMA_MCP_CONFIG_PATH), { recursive: true })
-  writeFileSync(FIGMA_MCP_CONFIG_PATH, JSON.stringify({ mcpServers: { figma: server } }, null, 2) + "\n", "utf-8")
-  if (ACTIVE_PROVIDER === "cursor") {
-    warn("The Figma MCP server is passed to Claude agents only — under Cursor, add it to .cursor/mcp.json yourself, or the agents can't read the design.")
+  if (!figmaApiKey) return cantFetch("there's no working Figma token this run")
+  const ids = [...figmaNodeIdsFromUrl(url), ...missing]
+  const u = new URL(url)
+  u.searchParams.set("node-id", ids.map((id) => id.replace(":", "-")).join(","))
+  const previousUrl = orchestratorConfig.figmaUrl
+  orchestratorConfig.figmaUrl = u.toString()
+  const result = await syncFigmaCache({ token: figmaApiKey, fileKey, url: orchestratorConfig.figmaUrl, force: true })
+  if (result.status !== "updated" && result.status !== "fresh") {
+    orchestratorConfig.figmaUrl = previousUrl
+    return cantFetch(describeFigmaError(result.error), figmaRetryTime(result.error))
   }
+  figmaCacheState = result
+  lastFigmaSyncAt = Date.now()
+  writeFileSync(ORCHESTRATOR_CONFIG_PATH, JSON.stringify({ ...loadOrchestratorConfig(), figmaUrl: orchestratorConfig.figmaUrl }, null, 2) + "\n", "utf-8")
+  log(`Added the Figma frame(s) the note links (${missing.join(", ")}) to figmaUrl and the design cache.`)
+  return `The Figma frame(s) the note links (${missing.join(", ")}) were just fetched into ${FIGMA_CACHE_DIR}/${result.changed?.length ? ` — new or changed screens: ${result.changed.join(", ")}` : ""}. Find them in its index.md.`
+}
+
+// Before each task: one cheap version check; screens are fetched again only
+// when the design actually changed (or the dashboard asked for it).
+async function syncFigmaBeforeTask() {
+  if (!figmaTargeted() || !figmaApiKey) return
+  const force = consumeFigmaRefreshRequest()
+  if (!force && Date.now() - lastFigmaSyncAt < 60000) return // startup just checked
+  const problem = await refreshFigmaCache(figmaApiKey, { force })
+  if (problem) await chooseFigmaFallback(figmaCacheState?.error)
+}
+
+// After the Frontend Agent: which screens this task was built from (for
+// noticing later that the designer changed them), or that it was built
+// without Figma at all.
+function noteFigmaBuild(task, reportPath) {
+  if (!figmaTargeted()) return
+  if (figmaFallback === "self") {
+    ensureDirFor(BUILT_WITHOUT_FIGMA_PATH)
+    if (!existsSync(BUILT_WITHOUT_FIGMA_PATH)) writeFileSync(BUILT_WITHOUT_FIGMA_PATH, "# Built without Figma\n\nTasks whose UI the agents designed themselves because the Figma design couldn't be read — align these with Figma.\n\n", "utf-8")
+    appendFileSync(BUILT_WITHOUT_FIGMA_PATH, `- ${new Date().toISOString().slice(0, 10)} — ${task.title} (report: ${reportPath})\n`, "utf-8")
+    return
+  }
+  if (figmaFallback || !existsSync(reportPath)) return
+  const line = /^\W*Figma screens\W*:\s*(.+)$/im.exec(readFileSync(reportPath, "utf-8"))?.[1] || ""
+  const ids = line.match(/\d+:\d+/g) || []
+  recordFigmaBuild(task.slug, ids)
 }
 
 function designSourceGuidance() {
@@ -444,9 +652,37 @@ function designSourceGuidance() {
   }
   if (src === "FIGMA") {
     const url = figmaUrl()
-    return url
-      ? `Design source of truth is the Figma file ${url} — read it with the "figma" MCP server's tools (get_figma_data / download_figma_images). Match its colors, spacing, typography, icons and component structure. If those tools aren't available or fail, don't design the UI yourself: stop and report it as blocked.`
-      : "Design source is Figma (via MCP)."
+    if (figmaFallback === "files") {
+      return `The Figma design (${url}) can't be read this run, so the human exported the screens into design-source/ instead — that is the design source of truth now. Match its colors, spacing, typography, icons and component structure.`
+    }
+    if (figmaFallback === "self") {
+      return `The Figma design (${url}) can't be read this run, and the human chose to continue without it: design the UI yourself per .rule/style-rules.md and the css-layer/ui-component-layer skills, consistent with the screens already built. Say in your report which screens you designed without Figma.`
+    }
+    const m = readFigmaManifest()
+    if (m && figmaCacheUsable(figmaFileKeyFromUrl(url), figmaNodeIdsFromUrl(url))) {
+      // Confirmed live: told every screen had a PNG when none did, the agent
+      // built a login screen from a skimmed 400KB JSON — half its elements gone.
+      const unrendered = m.screens.filter((s) => !s.png).length
+      const hasAssets = m.screens.some((s) => s.assets?.length)
+      return [
+        `Design source of truth is the Figma file ${url}, kept locally in ${FIGMA_CACHE_DIR}/ (version ${m.version}, fetched ${m.fetchedAt}).`,
+        `Start with ${FIGMA_CACHE_DIR}/index.md. For each screen you build, read its outline (screens/<name>.md) whole — every element with its size, layout, colors, typography and text — and build every element it lists: nav items, badges, cards, images, footer, all of it, in its layout order, not a simplified version.`,
+        unrendered === m.screens.length
+          ? `No screen has a PNG render this run, so the outline is the whole picture — follow it element by element.`
+          : `View the screen's PNG render too${unrendered ? ` (${unrendered} of ${m.screens.length} screens have none yet — for those, the outline is the whole picture)` : ""}.`,
+        `The node JSON (screens/<name>.json) holds exact values; it's too big to read whole, so search it for what the outline leaves out.`,
+        hasAssets
+          ? `Icons and logos are ready-made files in ${FIGMA_CACHE_DIR}/assets/ — use them as-is. Match the design exactly.`
+          : `Icon files couldn't be fetched this run — use the icon library's closest match to each icon the outline names. Match the design exactly.`,
+        // Confirmed live: the PRD had three stepper fields where the screen
+        // had two, and the agent squeezed in all three — clipped labels.
+        `Where the plan or docs/PRD.md calls for elements the screen doesn't have (or the other way round), don't squeeze them in or shrink text to fit: follow the screen's layout, and list each mismatch under "Design gaps" in your report so the human decides.`,
+        `Never call the Figma API or a Figma tool — read only the cache. This replaces any instruction to read Figma through MCP tools: their absence is expected, never a reason to report blocked.`,
+        figmaCacheState?.status === "stale" ? `Whether the Figma file changed since then couldn't be checked — build from the cache as it is.` : "",
+        `Frontend Agent: end your report with a line naming the screens you built from, by id — \`Figma screens: <id>, <id>\` (or \`Figma screens: none\`).`,
+      ].filter(Boolean).join(" ")
+    }
+    return `Design source is the Figma file ${url}, but there's no local copy of it — don't design the UI yourself: stop and report it as blocked.`
   }
   if (src === "DESIGNER_AGENT") {
     return "Design source is docs/design/mockups/ (Designer agent output) plus docs/design/design-notes.md and docs/design/favicon.svg."
@@ -545,6 +781,8 @@ function recordCost(role, label, rawStdout) {
     cacheReadTokens: parsed.usage?.cache_read_input_tokens ?? 0,
     costUsd:         parsed.total_cost_usd ?? 0,
     durationMs:      parsed.duration_ms ?? 0,
+    startedAtMs:     parsed.started_at_ms ?? null,
+    endedAtMs:       parsed.ended_at_ms ?? null,
   })
   
   // Persist incrementally to disk so costs aren't lost on crash/restart.
@@ -604,9 +842,32 @@ function readTaskHistory() {
   }
 }
 
+// Time agents actually spent working on this task: the union of every call's
+// wall-clock window. Merging (not summing) keeps parallel agents (backend
+// services, QA + Security) from being counted twice, and waits for a human
+// (approval gates, Continue, session-limit blocks) all fall between calls,
+// so they never count. Null when no call carried a window to measure.
+function computeActiveMs(entries) {
+  const windows = entries
+    .filter((e) => e.startedAtMs != null && e.endedAtMs != null)
+    .map((e) => [e.startedAtMs, e.endedAtMs])
+    .sort((a, b) => a[0] - b[0])
+  if (!windows.length) return null
+  let total = 0
+  let [start, end] = windows[0]
+  for (const [s, e] of windows.slice(1)) {
+    if (s > end) {
+      total += end - start
+      start = s
+    }
+    end = Math.max(end, e)
+  }
+  return total + (end - start)
+}
+
 // Appends one entry per completed task — never overwrites earlier ones,
 // unlike LAST_TASK_COST_PATH. Called once per task alongside writeLastTaskCost().
-function appendTaskHistory(taskLabel, totalCostUsd, totalCostNis, callCount) {
+function appendTaskHistory(taskLabel, totalCostUsd, totalCostNis, callCount, activeMs) {
   try {
     if (!existsSync(COST_DIR)) mkdirSync(COST_DIR, { recursive: true })
     const history = readTaskHistory()
@@ -615,6 +876,7 @@ function appendTaskHistory(taskLabel, totalCostUsd, totalCostNis, callCount) {
       totalCostUsd,
       totalCostNis,
       callCount,
+      activeMs,
       completedAt: new Date().toISOString(),
     })
     writeFileSync(TASK_HISTORY_PATH, JSON.stringify(history, null, 2), "utf-8")
@@ -731,7 +993,7 @@ function printCostTable(taskLabel) {
   // so it survives a restart and stays visible through the whole next task,
   // since nothing overwrites it again until THIS function runs once more.
   writeLastTaskCost(taskLabel)
-  appendTaskHistory(taskLabel, totalCost, totalCost * USD_TO_NIS, costLog.length)
+  appendTaskHistory(taskLabel, totalCost, totalCost * USD_TO_NIS, costLog.length, computeActiveMs(costLog))
   costLog = []
   
   // Task is complete — clear the incremental log.
@@ -810,15 +1072,26 @@ function appendChatLog(entry) {
 // orchestrator's reply, all in one go — takePendingNotes() below hands back
 // every queued note as a single blob per checkpoint, so there's no per-note
 // id to match against; one reply always closes out everything that was
-// pending at that moment.
+// pending at that moment. The reply's `replyTo` lists those notes' ts, so
+// the Chat tab files the reply under the questions it answers rather than
+// guessing from order (other orchestrator messages land in between).
 function markChatLogAddressed(replyText) {
   const log = readChatLog()
-  let changed = false
+  const replyTo = []
   for (const entry of log) {
-    if (entry.from === "human" && entry.status === "pending") { entry.status = "addressed"; changed = true }
+    if (entry.from === "human" && entry.status === "pending") { entry.status = "addressed"; replyTo.push(entry.ts) }
   }
-  if (replyText) { log.push({ ts: new Date().toISOString(), from: "orchestrator", text: replyText, status: "addressed" }) }
-  if (changed || replyText) writeFileSync(CHAT_LOG_FILE, JSON.stringify(log, null, 2))
+  if (replyText) { log.push({ ts: new Date().toISOString(), from: "orchestrator", text: replyText, status: "addressed", replyTo }); pushFigmaImageRequest(log) }
+  if (replyTo.length || replyText) writeFileSync(CHAT_LOG_FILE, JSON.stringify(log, null, 2))
+}
+
+// After the reply, so it's the chat's latest entry — the one the Chat tab
+// shows up-front instead of folding into history.
+function pushFigmaImageRequest(log) {
+  if (!figmaImageRequest) return
+  log.push({ ts: new Date().toISOString(), from: "orchestrator", text: figmaImageRequest, status: "addressed" })
+  figmaImageRequest = null
+  emitEvent("attention-needed", "orchestrator", "The Figma frame can't be fetched — attach a PNG export of it in the Chat tab")
 }
 
 function takePendingNotes() {
@@ -829,28 +1102,59 @@ function takePendingNotes() {
   return content
 }
 
-// One line per queued note, e.g. "- [2026-09-18T20:34:02.566Z] when owner
-// upload his dog image, the image not seen". Used by the post-backlog
-// checkpoint (see the main loop's "no more tasks" branch) to offer each
-// still-pending note as its own individually runnable choice, rather than
-// only ever being able to address the whole queue as one combined blob.
+// One entry per queued note, e.g. "- [2026-09-18T20:34:02.566Z] when owner
+// upload his dog image, the image not seen". A note typed with Shift+Enter
+// spans several lines: its "- [ts] " line plus every continuation line up to
+// the next "- [" entry, joined back with "\n".
 function listPendingNoteLines() {
   if (!existsSync(NOTES_FILE)) return []
-  return readFileSync(NOTES_FILE, "utf-8").split("\n").map((l) => l.trim()).filter(Boolean)
+  const entries = []
+  for (const line of readFileSync(NOTES_FILE, "utf-8").split("\n")) {
+    if (/^-\s*\[/.test(line) || !entries.length) entries.push(line)
+    else entries[entries.length - 1] += `\n${line}`
+  }
+  return entries.map((e) => e.trim()).filter(Boolean)
 }
 
-// Removes exactly one note line (by its own literal text, an exact match —
-// safe because these lines are never edited after being written, only
-// appended or fully consumed) and rewrites NOTES_FILE with whatever's left,
-// leaving every OTHER queued note untouched.
+function writePendingNoteLines(entries) {
+  if (entries.length) writeFileSync(NOTES_FILE, entries.join("\n") + "\n")
+  else if (existsSync(NOTES_FILE)) rmSync(NOTES_FILE)
+}
+
+// Removes exactly one note entry (by its own literal text, an exact match)
+// and rewrites NOTES_FILE with whatever's left, leaving every OTHER queued
+// note untouched.
 function takeSingleNoteLine(lineText) {
   const lines = listPendingNoteLines()
-  const remaining = lines.filter((l) => l !== lineText)
+  const remaining = lines.filter((l) => l !== lineText.trim())
   if (remaining.length === lines.length) return null // not found — nothing removed
-  if (remaining.length) writeFileSync(NOTES_FILE, remaining.join("\n") + "\n")
-  else if (existsSync(NOTES_FILE)) rmSync(NOTES_FILE)
+  writePendingNoteLines(remaining)
   // Strip the leading "- [timestamp] " so callers get just the note's own text.
-  return lineText.replace(/^-\s*\[[^\]]*\]\s*/, "")
+  return lineText.trim().replace(/^-\s*\[[^\]]*\]\s*/, "")
+}
+
+// The human changed a note that hasn't started yet (the Chat tab's "✎ Edit").
+// Only while it's still queued in NOTES_FILE — once "Run now" or a checkpoint
+// has taken it, the orchestrator is already working from the old text.
+// Image markers are re-appended, so editing the words never drops the images.
+// Returns false if no still-queued note had that ts.
+function editPendingNote(ts, newText) {
+  const log = readChatLog()
+  const entry = log.find((e) => e.from === "human" && e.status === "pending" && e.ts === ts)
+  if (!entry) return false
+  const lines = listPendingNoteLines()
+  const idx = lines.findIndex((l) => l.startsWith(`- [${ts}]`))
+  if (idx === -1) return false
+  const attachments = entry.attachments || []
+  const text = attachments.length
+    ? [newText || "(see the attached image)", ...attachments.map((p) => `[attached image: ${p}]`)].join(" ")
+    : newText
+  lines[idx] = `- [${ts}] ${text}`
+  writePendingNoteLines(lines)
+  entry.text = text
+  entry.editedAt = new Date().toISOString()
+  writeFileSync(CHAT_LOG_FILE, JSON.stringify(log, null, 2))
+  return true
 }
 
 // Marks only the ONE matching pending human chat-log entry as addressed
@@ -860,13 +1164,15 @@ function takeSingleNoteLine(lineText) {
 // just because one specific one was individually run.
 function markSingleChatLogAddressed(noteText, replyText) {
   const log = readChatLog()
+  const replyTo = []
   for (const entry of log) {
     if (entry.from === "human" && entry.status === "pending" && entry.text === noteText) {
       entry.status = "addressed"
+      replyTo.push(entry.ts)
       break
     }
   }
-  if (replyText) log.push({ ts: new Date().toISOString(), from: "orchestrator", text: replyText, status: "addressed" })
+  if (replyText) { log.push({ ts: new Date().toISOString(), from: "orchestrator", text: replyText, status: "addressed", replyTo }); pushFigmaImageRequest(log) }
   writeFileSync(CHAT_LOG_FILE, JSON.stringify(log, null, 2))
 }
 
@@ -903,6 +1209,7 @@ function deletePendingNote(ts) {
 // service name, and the project's service list varies per project anyway.
 function voiceCategory(agentKey) {
   if (["designer", "frontend", "qa", "security", "orchestrator", "qa-security"].includes(agentKey)) return agentKey
+  if (agentKey === "docs") return "orchestrator" // the orchestrator's own docs fixes in a fix round
   return "backend"
 }
 
@@ -1098,10 +1405,25 @@ function getPortListenerPid(port) {
         const cols = line.trim().split(/\s+/)
         if (cols.length >= 5 && cols[0] === "TCP" && cols[3] === "LISTENING" && cols[1].endsWith(`:${port}`)) return Number(cols[4])
       }
-      return null
+      return windowsListenerPidFallback(port)
     }
     const out = execSync(`lsof -nP -iTCP:${port} -sTCP:LISTEN -t`, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
     return Number(out.split("\n")[0]) || null
+  } catch {
+    return null
+  }
+}
+
+// Some Windows builds leave listening sockets out of `netstat -ano`
+// entirely and give them an empty state in Get-NetTCPConnection. Confirmed
+// live (build 26300): stale services held 4001/4005, every check said the
+// port was free, the restarted services died with EADDRINUSE, and QA kept
+// testing hours-old code. A listener is the row with no remote end.
+function windowsListenerPidFallback(port) {
+  const script = `Get-NetTCPConnection -LocalPort ${Number(port)} -ErrorAction SilentlyContinue | Where-Object { $_.RemotePort -eq 0 -and ($_.RemoteAddress -eq '0.0.0.0' -or $_.RemoteAddress -eq '::') } | Select-Object -First 1 -ExpandProperty OwningProcess`
+  try {
+    const out = execSync(`powershell -NoProfile -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`, { encoding: "utf-8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })
+    return Number(out.trim()) || null
   } catch {
     return null
   }
@@ -1146,7 +1468,19 @@ let FRONTEND_GENERATION = 0
 // ours is up" and both spawn a server — the second one silently on the next
 // port, abandoned the moment the marker was overwritten.
 let frontendEnsureInFlight = null
-function ensureFrontendDevServerRunning() {
+let frontendWaitingForInstallNoted = false // "not installed yet" is said once, not on every health poll
+// restart: true replaces even a current, healthy server. A restart waits for
+// an in-flight plain ensure instead of joining it — that one may well decide
+// to reuse the very server the caller needs gone.
+function ensureFrontendDevServerRunning({ restart = false } = {}) {
+  if (restart) {
+    const run = (frontendEnsureInFlight || Promise.resolve())
+      .catch(() => {})
+      .then(() => startOrReuseFrontendDevServer({ restart: true }))
+      .finally(() => { if (frontendEnsureInFlight === run) frontendEnsureInFlight = null })
+    frontendEnsureInFlight = run
+    return run
+  }
   if (!frontendEnsureInFlight) {
     frontendEnsureInFlight = startOrReuseFrontendDevServer().finally(() => { frontendEnsureInFlight = null })
   }
@@ -1162,9 +1496,23 @@ function ensureFrontendDevServerRunning() {
 // walking forward from FRONTEND_DEV_URL's default one (--strictPort makes
 // Vite fail fast instead of silently picking a different port itself)
 // rather than assuming whatever's on the default port belongs to us.
-async function startOrReuseFrontendDevServer() {
+async function startOrReuseFrontendDevServer({ restart = false } = {}) {
   const frontendDir = "frontend"
   if (!existsSync(join(frontendDir, "package.json"))) return
+  // Not installed yet (the agent writes package.json before its own npm
+  // install) — wait; a later check starts it. Confirmed live: starting anyway
+  // fell through to `npm.cmd run dev` under shell:true, which on Windows
+  // opened a visible console per attempt — the error landed in that window,
+  // not the log, and the retries opened dozens of them. On Windows only the
+  // direct Vite entrypoint is ever used (see below), so require it here.
+  const viteBin = join(frontendDir, "node_modules", "vite", "bin", "vite.js")
+  const installed = process.platform === "win32" ? existsSync(viteBin) : existsSync(join(frontendDir, "node_modules"))
+  if (!installed) {
+    if (!frontendWaitingForInstallNoted) log("The frontend's dependencies aren't installed yet — the dashboard preview starts once they are.")
+    frontendWaitingForInstallNoted = true
+    return
+  }
+  frontendWaitingForInstallNoted = false
 
   const marker = readFrontendMarker()
   const depsHash = frontendDepsHash()
@@ -1188,12 +1536,21 @@ async function startOrReuseFrontendDevServer() {
     // bound to this exact recorded port by the time this ran again; a
     // bare fetch() would have "reused" that unrelated server instead of
     // noticing it wasn't ours anymore.
-    const reachable = await isOurFrontendAt(candidateUrl)
-    if (reachable && marker.depsHash === depsHash && Number(marker.port) === expectedPort && (marker.envHash ?? envHash) === envHash) {
+    const reachable = await isOurFrontendUp(candidateUrl)
+    if (!restart && reachable && marker.depsHash === depsHash && Number(marker.port) === expectedPort && (marker.envHash ?? envHash) === envHash) {
       FRONTEND_DEV_URL = candidateUrl
       return // our own previously-started server is still up and current — reuse it
     }
-    if (reachable && Number(marker.port) !== expectedPort) {
+    if (restart && reachable) {
+      // Vite keeps transformed modules in memory and only refreshes one when
+      // its file watcher reports the change. Confirmed live (Windows): a
+      // server up since the previous day kept serving a UserAvatar.tsx from
+      // before the Frontend Agent added an export — every page went blank
+      // with "does not provide an export named 'UserAvatar'", while a clean
+      // build of the same code passed. Deps, env and port were all unchanged,
+      // so the server was reused through two fix rounds that changed nothing.
+      log(`Restarting the frontend dev server on port ${marker.port} so it serves the code on disk, not its in-memory module cache.`)
+    } else if (reachable && Number(marker.port) !== expectedPort) {
       log(`The frontend dev server is on port ${marker.port}, but this run allocated ${expectedPort} — moving it.`)
     } else if (reachable && marker.envHash && marker.envHash !== envHash) {
       log(`Backend ports changed since the frontend dev server started — restarting it so it points at them.`)
@@ -1259,13 +1616,12 @@ async function startOrReuseFrontendDevServer() {
       // "Terminate batch job (Y/N)?" prompt (stdin is "ignore") instead of the
       // frontend ever actually starting. Bypassing npm entirely — spawning
       // Vite's own JS entrypoint directly via node.exe, a real executable, no
-      // shell/batch-file involved at all — sidesteps both problems. Falls back
-      // to the npm/shell route (with the known Ctrl+C caveat) if that
-      // entrypoint isn't where expected, e.g. a non-Vite frontend tool.
-      const viteBin = join(frontendDir, "node_modules", "vite", "bin", "vite.js")
-      const child = process.platform === "win32" && existsSync(viteBin)
+      // shell/batch-file involved at all — sidesteps both problems. The
+      // npm.cmd route is never used on Windows: it opens a visible console
+      // (the check at the top of this function waits for vite.js instead).
+      const child = process.platform === "win32"
         ? spawn(process.execPath, [join("node_modules", "vite", "bin", "vite.js"), ...portArgs], spawnOpts)
-        : spawn(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "dev", "--", ...portArgs], { ...spawnOpts, shell: process.platform === "win32" })
+        : spawn("npm", ["run", "dev", "--", ...portArgs], spawnOpts)
 
       // --strictPort makes Vite exit immediately (nonzero) rather than
       // silently rebinding elsewhere if `port` turns out to be taken —
@@ -1274,15 +1630,31 @@ async function startOrReuseFrontendDevServer() {
       // success the instant spawn() returns (which only means the OS
       // accepted the exec call, not that Vite itself actually bound the
       // port yet).
+      let exited = false
       const survived = await new Promise((resolve) => {
         let settled = false
-        child.on("exit", () => { if (!settled) { settled = true; resolve(false) } })
+        child.on("exit", () => { exited = true; if (!settled) { settled = true; resolve(false) } })
         setTimeout(() => { if (!settled) { settled = true; resolve(true) } }, 2500)
       })
 
       if (survived) {
+        // Alive isn't ready. Confirmed live: Vite took 8.9s to answer after a
+        // restart (dep re-optimization), the live-app gate probed it right
+        // after this returned at 2.5s, and failed the task twice — fix rounds
+        // can't help, since nothing in the code was wrong. Wait until it
+        // actually serves the page (or dies), so every caller gets a server
+        // that answers.
+        const url = `http://localhost:${port}`
+        const readyBy = Date.now() + 45000
+        while (!exited && Date.now() < readyBy && !(await isOurFrontendAt(url))) {
+          await new Promise((r) => setTimeout(r, 500))
+        }
+        if (exited) {
+          warn(`The frontend dev server exited while starting on port ${port} (attempt ${attempt + 1}/${MAX_PORT_ATTEMPTS}) — see ${logPath}. Retrying.`)
+          continue
+        }
         child.unref()
-        FRONTEND_DEV_URL = `http://localhost:${port}`
+        FRONTEND_DEV_URL = url
         FRONTEND_GENERATION += 1
         writeFileSync(FRONTEND_PORT_MARKER, JSON.stringify({ port, pid: child.pid, depsHash, envHash, startedAt: new Date().toISOString() }), "utf-8")
         log(`Started the frontend dev server in the background (PID ${child.pid}, port ${port}) for the dashboard preview — output logged to ${logPath}.`)
@@ -1552,24 +1924,23 @@ function movedPortMap() {
   return map
 }
 
-// Source files that configure URLs — src/ plus root config files. Small
-// projects; read fresh each time so an agent's new config is picked up.
+// Source files that configure URLs — every non-test source file in `dir`.
+// Not just src/: confirmed live, a gateway's code lived in api/, its CORS
+// origin was never found, and the frontend on a moved port was blocked.
+// Small projects; read fresh each time so an agent's new config is picked up.
 function configSourceFiles(dir) {
   const files = []
   const walk = (d) => {
     let entries = []
     try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
     for (const e of entries) {
-      if (["node_modules", "dist", "build", "coverage", ".vite"].includes(e.name)) continue
+      if (["node_modules", "dist", "build", "coverage", ".vite", "__tests__", "tests", "e2e", "test-results", "playwright-report"].includes(e.name) || e.name.startsWith(".")) continue
       const p = join(d, e.name)
       if (e.isDirectory()) walk(p)
       else if (/\.(m?[jt]sx?|cjs)$/.test(e.name) && !/\.(test|spec)\./.test(e.name)) files.push(p)
     }
   }
-  walk(join(dir, "src"))
-  try {
-    for (const e of readdirSync(dir)) if (/\.config\.(m?[jt]s|cjs)$/.test(e)) files.push(join(dir, e))
-  } catch {}
+  walk(dir)
   return files
 }
 
@@ -1604,6 +1975,13 @@ function devPortEnvFor(dir) {
       const [, name, port] = m
       const to = moved.get(Number(port))
       if (to && name !== "PORT") env[name] = String(to) // a service's own PORT is set explicitly
+    }
+    // FRONTEND_ORIGIN (templates/backend/.env.shared.example) by name, however
+    // its default is written. Confirmed live: `process.env.FRONTEND_ORIGIN ?? ''`
+    // with the fallback in a separate DEV_FRONTEND_ORIGIN constant matched no
+    // pattern above, and the gateway CORS-blocked the frontend on 5176.
+    if (DEV_PORTS?.frontend && DEV_PORTS.frontend !== defaultFrontendPort() && /\bFRONTEND_ORIGIN\b/.test(text)) {
+      env.FRONTEND_ORIGIN = `http://localhost:${DEV_PORTS.frontend}`
     }
   }
   return env
@@ -1671,6 +2049,16 @@ async function ensureBackendServicesRunning() {
   for (const key of pending) {
     const dir = `backend/${key}`
     const port = servicePort(key)
+
+    // Same as the frontend: not installed yet → wait, don't start. Without
+    // node_modules the start below fell through to `npm.cmd run dev` under
+    // shell:true — a visible console window per service on Windows, failing
+    // inside it. Un-marked so a later call retries once the install is done.
+    if (!existsSync(join(dir, "node_modules"))) {
+      backendServiceStartAttempted.delete(key)
+      BACKEND_SERVICE_STATUS[key] = { state: "down", port, detail: "dependencies not installed yet" }
+      continue
+    }
 
     // Our own service left over from an EARLIER run: its file watcher died
     // with that run, so it keeps serving whatever code existed when it
@@ -1887,8 +2275,10 @@ async function switchToVerificationDb() {
     warn("No MONGODB_URI in the shared backend config yet — verification runs against the regular database.")
     return
   }
+  log(VERIFY_DB_ACTIVE
+    ? "Resetting the verification database for a fresh verification round..."
+    : "Switching the backend services to the verification database while the agents work (your own data stays untouched; the app you have open shows test data until this task's verification ends)...")
   VERIFY_DB_ACTIVE = true
-  log("Switching the backend services to the verification database (your own data stays untouched; the app you have open shows the test data until verification ends)...")
   await restartBackendServicesOnCurrentDb()
 }
 
@@ -2236,6 +2626,25 @@ function startDashboardServer() {
       return
     }
 
+    if (req.url === "/auto-resume-after-limit" && req.method === "POST") {
+      let body = ""
+      req.on("data", (chunk) => { body += chunk })
+      req.on("end", () => {
+        try {
+          const enabled = Boolean(JSON.parse(body || "{}").enabled)
+          const updated = { ...loadOrchestratorConfig(), autoResumeAfterLimit: enabled }
+          writeFileSync(ORCHESTRATOR_CONFIG_PATH, JSON.stringify(updated, null, 2) + "\n", "utf-8")
+          log(`Auto-resume after a session limit turned ${enabled ? "on" : "off"} from the dashboard.`)
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ ok: true }))
+        } catch (e) {
+          res.writeHead(400, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: e.message }))
+        }
+      })
+      return
+    }
+
     if (req.url === "/status.json") {
       // `services` is injected fresh on every request — refreshBackendServiceKeys()
       // re-scans (disk + backlog `scope:`) right here, not just once at
@@ -2275,6 +2684,7 @@ function startDashboardServer() {
         ...base,
         services: BACKEND_SERVICE_KEYS,
         awaitingInput,
+        autoResumeAfterLimit: getAutoResumeAfterLimit(),
         claudeAccount: ACTIVE_ACCOUNT_EMAIL,
         llmProvider: ACTIVE_PROVIDER,
         llmAccount: ACTIVE_ACCOUNT_EMAIL,
@@ -2479,6 +2889,45 @@ function startDashboardServer() {
       return
     }
 
+    // Rewrites one note that hasn't started yet — see editPendingNote().
+    if (req.url === "/note/edit" && req.method === "POST") {
+      let body = ""
+      req.on("data", (chunk) => { body += chunk })
+      req.on("end", () => {
+        let ts = ""
+        let text = ""
+        try {
+          const parsed = JSON.parse(body || "{}")
+          ts = String(parsed.ts ?? "")
+          text = String(parsed.text ?? "").trim()
+        } catch (e) {
+          res.writeHead(400)
+          res.end()
+          return
+        }
+        try {
+          const entry = readChatLog().find((e) => e.from === "human" && e.ts === ts)
+          if (!text && !entry?.attachments?.length) {
+            res.writeHead(400, { "Content-Type": "application/json" })
+            res.end(JSON.stringify({ error: "Empty note." }))
+            return
+          }
+          if (!editPendingNote(ts, text)) {
+            res.writeHead(409, { "Content-Type": "application/json" })
+            res.end(JSON.stringify({ error: "That note has already started — it can't be edited now." }))
+            return
+          }
+          log(`Note edited from dashboard: [${ts}] "${text}"`)
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ status: "ok" }))
+        } catch (e) {
+          res.writeHead(500, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: e.message }))
+        }
+      })
+      return
+    }
+
     // Kills a stuck `claude auth login` (closed the browser tab too early,
     // signed into the wrong account, the CLI just hung, ...) so the human
     // isn't stuck retyping into a dead prompt forever with no way out except
@@ -2490,6 +2939,40 @@ function startDashboardServer() {
       if (activeLoginChild) killProcessTree(activeLoginChild)
       res.writeHead(204)
       res.end()
+      return
+    }
+
+    // The dashboard's 🎨 Refresh Design: shown only for a Figma design source.
+    // The refresh itself runs before the next task starts — never under an
+    // agent that's reading the cache right now.
+    if (req.url === "/figma-cache.json") {
+      const m = figmaTargeted() ? readFigmaManifest() : null
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+      res.end(JSON.stringify({
+        enabled: figmaTargeted(),
+        fetchedAt: m?.fetchedAt || null,
+        version: m?.version || null,
+        screens: m?.screens?.length || 0,
+        // Shown as a banner: confirmed live, a failed render sat as one log
+        // line while every screen was built without its picture.
+        unrendered: m?.screens?.filter((s) => !s.png).length || 0,
+        renderRetryAt: m?.renderRetryAt || null,
+        refreshRequested: existsSync(FIGMA_REFRESH_FLAG),
+        fallback: figmaFallback,
+      }))
+      return
+    }
+    if (req.url === "/figma-refresh" && req.method === "POST") {
+      if (!figmaTargeted()) {
+        res.writeHead(400, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "This project's design source isn't Figma." }))
+        return
+      }
+      mkdirSync(dirname(FIGMA_REFRESH_FLAG), { recursive: true })
+      writeFileSync(FIGMA_REFRESH_FLAG, new Date().toISOString(), "utf-8")
+      log("Figma design refresh requested from the dashboard — it runs before the next task starts.")
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true }))
       return
     }
 
@@ -3292,9 +3775,13 @@ function keepSystemAwake() {
 // the fix rounds ran out and the whole run stopped. Each is posted to the
 // Chat once (remembered across runs), and the run goes on.
 const HUMAN_ACTIONS_STATE = `${STATE_DIR}/human-actions.json`
+// Tolerant of how agents actually write it — confirmed live: mid-line, in
+// bold, with a note before the colon ("**HUMAN ACTION REQUIRED (unresolved):** rotate…").
 function humanActionsIn(reportPath) {
   if (!existsSync(reportPath)) return []
-  return [...readFileSync(reportPath, "utf-8").matchAll(/^\s*HUMAN ACTION REQUIRED:\s*(.+?)\s*$/gim)].map((m) => m[1])
+  return [...readFileSync(reportPath, "utf-8").matchAll(/HUMAN ACTION REQUIRED\b[^:\n]*:\**\s*(.+?)\s*$/gim)]
+    .map((m) => m[1].replace(/^\*+\s*|\s*\*+$/g, "").trim())
+    .filter(Boolean)
 }
 function postHumanActions(actions, source) {
   let posted = []
@@ -3377,6 +3864,7 @@ async function automatedSecurityChecks() {
       bad ? `npm audit: ${counts.critical || 0} critical, ${counts.high || 0} high — run "npm --prefix ${dir} audit" for details` : "npm audit: none")
   }
 
+  redactReportsOnDisk()
   const leaks = findSecretsOutsideGitignore()
   add("no secrets in files git would commit", leaks.length === 0,
     leaks.length ? `${leaks.map((l) => `${l.file}${l.line ? `:${l.line}` : ""}`).join(", ")} — move each value to a gitignored env file` : "none, committed or not")
@@ -3591,44 +4079,123 @@ async function lanIpAddress() {
 
 // Every "env var with a localhost default" in the frontend's config
 // (VITE_API_BASE_URL ?? 'http://localhost:4000', ...) pointed at `ip`
-// instead, on the port actually in use — same patterns as devPortEnvFor().
+// instead, on the port actually in use — same patterns as devPortEnvFor(),
+// plus a default held in a const of the same file
+// (X ?? DEFAULT_BASE_URL, const DEFAULT_BASE_URL = isNative ? '...' : '...'),
+// and the Android emulator's alias for this computer (10.0.2.2) counts as
+// localhost. Confirmed live: an agent moved the default behind such a const,
+// nothing matched, and the APK shipped calling 10.0.2.2 — unreachable from a
+// real phone, so every API call failed and the app showed raw phrase keys.
+const HOST_ALIASES = "(?:localhost|127\\.0\\.0\\.1|10\\.0\\.2\\.2)"
 function lanEnvForApk(ip) {
   const moved = movedPortMap()
   const env = {}
-  const url = `['"\`](https?:\\/\\/(?:localhost|127\\.0\\.0\\.1):(\\d+)[^'"\`]*)['"\`]`
+  const url = `['"\`](https?:\\/\\/${HOST_ALIASES}:(\\d+)[^'"\`]*)['"\`]`
   const patterns = [
     new RegExp(`(?:process\\.env|import\\.meta\\.env)\\.([A-Z0-9_]+)\\s*(?:\\?\\?|\\|\\|)\\s*${url}`, "g"),
     new RegExp(`\\b[\\w$.]+\\(\\s*['"]([A-Z0-9_]+)['"]\\s*,\\s*${url}`, "g"),
   ]
+  const toLan = (name, defaultUrl, port) => {
+    const to = moved.get(Number(port)) || Number(port)
+    env[name] = defaultUrl.replace(new RegExp(`\\/\\/${HOST_ALIASES}:\\d+`), `//${ip}:${to}`)
+  }
   for (const file of configSourceFiles("frontend")) {
     let text = ""
     try { text = readFileSync(file, "utf-8") } catch { continue }
     for (const re of patterns) {
-      for (const [, name, defaultUrl, port] of text.matchAll(re)) {
-        const to = moved.get(Number(port)) || Number(port)
-        env[name] = defaultUrl.replace(/\/\/(?:localhost|127\.0\.0\.1):\d+/, `//${ip}:${to}`)
-      }
+      for (const [, name, defaultUrl, port] of text.matchAll(re)) toLan(name, defaultUrl, port)
+    }
+    for (const [, name, constName] of text.matchAll(/(?:process\.env|import\.meta\.env)\.([A-Z0-9_]+)\s*(?:\?\?|\|\|)\s*([A-Za-z_$][\w$]*)\b/g)) {
+      if (env[name]) continue
+      const value = text.match(new RegExp(`\\b(?:const|let|var)\\s+${constName.replace(/\$/g, "\\$")}\\b[^=]*=([^;\\n]+)`))?.[1]
+      const found = value?.match(new RegExp(url))
+      if (found) toLan(name, found[1], found[2])
     }
   }
   return env
 }
 
-// After `cap sync` — edits only files that sync regenerates every time,
-// never the project's own capacitor.config.*: the app is served as
-// http://localhost (an https page can't call the http:// backend or open a
-// ws:// socket — mixed content), and Android is allowed plain HTTP, which it
-// blocks by default since API 28.
-function allowLanHttpInApkBuild() {
+// What the phone will actually call: the backend addresses in the web build
+// that went into the app (`publicDir`). Every other check tests only the
+// addresses lanEnvForApk() found — when it found none, they all passed and
+// an APK that couldn't reach the backend was reported ready. Returns a
+// problem, or null when the build calls this computer at `lanIp`.
+function bundledBackendProblem(publicDir, lanIp) {
+  let text = ""
+  const walk = (d) => {
+    let entries = []
+    try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) walk(p)
+      else if (/\.m?js$/.test(e.name)) try { text += readFileSync(p, "utf-8") } catch {}
+    }
+  }
+  walk(publicDir)
+  if (!text || text.includes(`//${lanIp}:`)) return null
+  const called = [...new Set(text.match(new RegExp(`https?:\\/\\/${HOST_ALIASES}:\\d+`, "g")) || [])]
+  return `the app's web build doesn't call the backend on this computer (${lanIp}) — it calls ${called.length ? called.join(", ") : "no backend address agent-hub could find"}, which a phone can't reach. Agent-hub points the frontend at this computer through its API URL env var, which it finds by its localhost default (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:4000' in frontend/src); keep that default in that form.`
+}
+
+// After `cap sync` — the app is served as http://localhost (an https page
+// can't call the http:// backend or open a ws:// socket — mixed content), and
+// Android must allow plain HTTP to this computer, which it blocks by default
+// since API 28. capacitor.config.json is regenerated by every sync, so it's
+// edited in place; the project's own capacitor.config.* never is. How HTTP
+// is allowed depends on the project's own manifest:
+// - a networkSecurityConfig: that file decides (usesCleartextTraffic is
+//   ignored beside it), so the debug variant's copy gets an exception for
+//   `lanIp` — for this build only, restored after Gradle, never in the
+//   release. Confirmed live: forcing usesCleartextTraffic="true" into the
+//   plugins manifest of a project whose manifest set it false failed the
+//   manifest merge, and that build never finished.
+// - usesCleartextTraffic set by the project, without a config: left as is.
+// - neither (Capacitor's scaffold): the plugins manifest, also regenerated
+//   by sync, allows it.
+// Returns { restore, blocked }: `restore` undoes the temporary change to the
+// project's files; `blocked` — which APKs the project's own policy keeps
+// off the backend's plain HTTP: "release", "all", or null.
+function allowLanHttpInApkBuild(lanIp) {
   const android = join("frontend", "android")
   const configPath = join(android, "app", "src", "main", "assets", "capacitor.config.json")
   const config = JSON.parse(readFileSync(configPath, "utf-8"))
   config.server = { ...config.server, androidScheme: "http", cleartext: true }
   writeFileSync(configPath, JSON.stringify(config, null, "\t"))
-  const manifestPath = join(android, "capacitor-cordova-android-plugins", "src", "main", "AndroidManifest.xml")
-  const manifest = readFileSync(manifestPath, "utf-8")
-  if (!manifest.includes("usesCleartextTraffic")) {
-    writeFileSync(manifestPath, manifest.replace(/<application\b/, '<application android:usesCleartextTraffic="true"'))
+
+  const appManifest = readFileSync(join(android, "app", "src", "main", "AndroidManifest.xml"), "utf-8")
+  const securityConfig = appManifest.match(/android:networkSecurityConfig="@xml\/([\w.]+)"/)?.[1]
+  if (securityConfig) {
+    const mainConfig = readFileSync(join(android, "app", "src", "main", "res", "xml", `${securityConfig}.xml`), "utf-8")
+    const debugPath = join(android, "app", "src", "debug", "res", "xml", `${securityConfig}.xml`)
+    const original = existsSync(debugPath) ? readFileSync(debugPath, "utf-8") : null
+    const base = original ?? mainConfig
+    if (!base.includes("</network-security-config>")) throw new Error(`${debugPath} has no </network-security-config> to add this computer's address to`)
+    const exception = [
+      `    <!-- Added by agent-hub for this build only: the phone reaches the backend on this computer. -->`,
+      `    <domain-config cleartextTrafficPermitted="true">`,
+      `        <domain includeSubdomains="false">${lanIp}</domain>`,
+      `    </domain-config>`,
+      ``,
+    ].join("\n")
+    mkdirSync(dirname(debugPath), { recursive: true })
+    writeFileSync(debugPath, base.replace("</network-security-config>", `${exception}</network-security-config>`))
+    return {
+      restore: () => (original === null ? rmSync(debugPath, { force: true }) : writeFileSync(debugPath, original)),
+      blocked: /cleartextTrafficPermitted="true"/.test(mainConfig) ? null : "release",
+    }
   }
+  if (/android:usesCleartextTraffic="false"/.test(appManifest)) {
+    appendFileSync(ANDROID_BUILD_LOG, `The app's manifest sets usesCleartextTraffic="false" — left as is, so the APKs can't reach the backend over HTTP.\n`)
+    return { restore: () => {}, blocked: "all" }
+  }
+  if (!/android:usesCleartextTraffic=/.test(appManifest)) {
+    const manifestPath = join(android, "capacitor-cordova-android-plugins", "src", "main", "AndroidManifest.xml")
+    const manifest = readFileSync(manifestPath, "utf-8")
+    if (!manifest.includes("usesCleartextTraffic")) {
+      writeFileSync(manifestPath, manifest.replace(/<application\b/, '<application android:usesCleartextTraffic="true"'))
+    }
+  }
+  return { restore: () => {}, blocked: null }
 }
 
 // One build step, async (Gradle can take minutes — a sync call would freeze
@@ -3716,6 +4283,124 @@ async function checkApkBackendAccess(lanEnv, appOrigin = "http://localhost") {
   return problems
 }
 
+// Everything that keeps the app off the backend: an address the phone can't
+// reach baked into the build, then the backend's own answer (CORS).
+const ANDROID_WEB_DIR = join("frontend", "android", "app", "src", "main", "assets", "public")
+async function apkBackendProblems(publicDir, lanIp, lanEnv, appOrigin) {
+  const bundled = bundledBackendProblem(publicDir, lanIp)
+  return [...(bundled ? [bundled] : []), ...(await checkApkBackendAccess(lanEnv, appOrigin))]
+}
+
+// ─── App icons ───────────────────────────────────────────────────────────────
+//
+// The native app icons, made by this script from the web app's favicon (the
+// one the frontend installed — see agents/frontend/CLAUDE.md Step 3a) on
+// every build where the favicon changed. Before, nothing replaced
+// Capacitor's scaffold icons — confirmed live: the APK installed with
+// Android's stock icon. Every icon is the favicon on its own background
+// color, sampled from the favicon's edge, so a rounded-square mark still
+// fills the square edge to edge:
+// - Android, per density: the legacy square icon (the favicon as is), the
+//   round one, and the adaptive icon — foreground with the whole favicon in
+//   the 72dp of 108dp a launcher shows, background color in values/.
+// - iOS: every size the app icon set lists (Capacitor's lists one 1024px
+//   icon), opaque, as the App Store requires.
+// Rendered with the project's own Playwright, like the live app gate.
+const APP_ICONS_STATE = `${STATE_DIR}/app-icons.json`
+const ANDROID_DENSITIES = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 }
+const IOS_APP_ICON_SET = join("frontend", "ios", "App", "App", "Assets.xcassets", "AppIcon.appiconset")
+
+function appIconSource() {
+  return [join("frontend", "public", "favicon.svg"), join("docs", "design", "favicon.svg")].find((p) => existsSync(p)) || null
+}
+
+// What generateAppIcons(platform) writes: [{ file, size, scale, round?, transparent? }].
+function appIconJobs(platform) {
+  if (platform === "android") {
+    const res = join("frontend", "android", "app", "src", "main", "res")
+    return Object.entries(ANDROID_DENSITIES).flatMap(([density, x]) => [
+      { file: join(res, `mipmap-${density}`, "ic_launcher.png"), size: 48 * x, scale: 1, transparent: true },
+      { file: join(res, `mipmap-${density}`, "ic_launcher_round.png"), size: 48 * x, scale: 1, round: true },
+      { file: join(res, `mipmap-${density}`, "ic_launcher_foreground.png"), size: 108 * x, scale: 72 / 108 },
+    ])
+  }
+  let images = []
+  try { images = JSON.parse(readFileSync(join(IOS_APP_ICON_SET, "Contents.json"), "utf-8")).images || [] } catch {}
+  return images.filter((i) => i.filename && i.size).map((i) => ({
+    file: join(IOS_APP_ICON_SET, i.filename),
+    size: Math.round(parseFloat(i.size) * (parseFloat(i.scale) || 1)),
+    scale: 1,
+  }))
+}
+
+function appIconsStale(platform) {
+  const source = appIconSource()
+  if (!source) return false
+  let state = {}
+  try { state = JSON.parse(readFileSync(APP_ICONS_STATE, "utf-8")) } catch {}
+  const hash = createHash("sha1").update(readFileSync(source)).digest("hex")
+  return state[platform] !== hash || !appIconJobs(platform).every((j) => existsSync(j.file))
+}
+
+// Writes `platform`'s icons when stale. Never throws — a missing icon
+// shouldn't fail the app build; returns a problem to report, or null.
+async function generateAppIcons(platform) {
+  const source = appIconSource()
+  if (!source) return "there's no favicon to make it from (frontend/public/favicon.svg), so the app keeps the default icon"
+  if (!appIconsStale(platform)) return null
+  const jobs = appIconJobs(platform)
+  if (!jobs.length) return `${join(IOS_APP_ICON_SET, "Contents.json")} lists no icon files, so the app keeps the default icon`
+  let chromium
+  const projectRequire = createRequire(resolve("frontend", "package.json"))
+  for (const mod of ["@playwright/test", "playwright"]) {
+    try { chromium = projectRequire(mod).chromium; break } catch {}
+  }
+  if (!chromium) return "Playwright isn't installed in frontend/ (npm --prefix frontend i -D @playwright/test), so the app keeps the default icon"
+  const svg = readFileSync(source)
+  let browser
+  try {
+    browser = await chromium.launch()
+    const page = await browser.newPage()
+    const { background, pngs } = await page.evaluate(async ({ svgBase64, jobs }) => {
+      const img = new Image()
+      img.src = `data:image/svg+xml;base64,${svgBase64}`
+      await img.decode()
+      const probe = document.createElement("canvas")
+      probe.width = probe.height = 64
+      probe.getContext("2d").drawImage(img, 0, 0, 64, 64)
+      const [r, g, b, a] = probe.getContext("2d").getImageData(32, 4, 1, 1).data
+      const background = a > 200 ? `#${[r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")}` : "#ffffff"
+      const pngs = jobs.map(({ size, scale, round, transparent }) => {
+        const canvas = document.createElement("canvas")
+        canvas.width = canvas.height = size
+        const ctx = canvas.getContext("2d")
+        if (round) { ctx.beginPath(); ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2); ctx.clip() }
+        if (!transparent) { ctx.fillStyle = background; ctx.fillRect(0, 0, size, size) }
+        const drawn = size * scale
+        ctx.drawImage(img, (size - drawn) / 2, (size - drawn) / 2, drawn, drawn)
+        return canvas.toDataURL("image/png").split(",")[1]
+      })
+      return { background, pngs }
+    }, { svgBase64: svg.toString("base64"), jobs })
+    jobs.forEach((j, i) => { mkdirSync(dirname(j.file), { recursive: true }); writeFileSync(j.file, Buffer.from(pngs[i], "base64")) })
+    if (platform === "android") {
+      const colorPath = join("frontend", "android", "app", "src", "main", "res", "values", "ic_launcher_background.xml")
+      const colors = existsSync(colorPath) ? readFileSync(colorPath, "utf-8") : `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n`
+      writeFileSync(colorPath, colors.replace(/(<color name="ic_launcher_background">)[^<]*(<\/color>)/, `$1${background.toUpperCase()}$2`))
+    }
+  } catch (e) {
+    return `rendering it from ${source} failed (${String(e.message).split("\n")[0]}), so the app keeps the default icon`
+  } finally {
+    await browser?.close().catch(() => {})
+  }
+  let state = {}
+  try { state = JSON.parse(readFileSync(APP_ICONS_STATE, "utf-8")) } catch {}
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(APP_ICONS_STATE, JSON.stringify({ ...state, [platform]: createHash("sha1").update(svg).digest("hex") }, null, 2))
+  log(`${platform === "android" ? "Android" : "iOS"} app icons made from ${source}.`)
+  return null
+}
+
 async function buildAndroidApk() {
   if (!androidTargeted()) return
   const { sdk, javaHome, missing } = androidToolchain()
@@ -3727,9 +4412,9 @@ async function buildAndroidApk() {
   }
 
   const currentIp = await lanIpAddress()
-  if (ANDROID_APK?.state === "ready" && buildUpToDate(ANDROID_BUILD_STATE, buildFingerprint(currentIp), [resolve(APK_OUTPUT_DIR, `${basename(process.cwd())}-debug.apk`)])) {
+  if (ANDROID_APK?.state === "ready" && !appIconsStale("android") && buildUpToDate(ANDROID_BUILD_STATE, buildFingerprint(currentIp), [resolve(APK_OUTPUT_DIR, `${basename(process.cwd())}-debug.apk`)])) {
     // Same APKs — but the backend may have changed since, so check it again (cheap).
-    const backendProblems = currentIp ? await checkApkBackendAccess(lanEnvForApk(currentIp)) : []
+    const backendProblems = currentIp ? await apkBackendProblems(ANDROID_WEB_DIR, currentIp, lanEnvForApk(currentIp)) : []
     ANDROID_APK = { ...ANDROID_APK, lanIp: currentIp, backendProblems }
     log("Android APKs are up to date with the code — not rebuilding.")
     return
@@ -3751,29 +4436,44 @@ async function buildAndroidApk() {
   const lanEnv = lanIp ? lanEnvForApk(lanIp) : {}
   const webEnv = { ...env, ...lanEnv }
   if (!lanIp) warn("No local-network address found — the APK will call localhost, so the backend won't be reachable from a phone.")
+  let lanHttp = { restore: () => {}, blocked: null }
+  let iconProblem = null
+  const afterSync = async () => {
+    if (lanIp) lanHttp = allowLanHttpInApkBuild(lanIp)
+    iconProblem = await generateAppIcons("android")
+    if (iconProblem) appendFileSync(ANDROID_BUILD_LOG, `App icon: ${iconProblem}\n`)
+  }
   const steps = [
     { command: "npm", args: ["run", "build"], cwd: "frontend", env: webEnv },
     ...(existsSync(join("frontend", "android")) ? [] : [{ command: "npx", args: ["cap", "add", "android"], cwd: "frontend" }]),
-    { command: "npx", args: ["cap", "sync", "android"], cwd: "frontend", after: lanIp ? allowLanHttpInApkBuild : null },
+    { command: "npx", args: ["cap", "sync", "android"], cwd: "frontend", after: afterSync },
     // Both variants in one Gradle run — the release comes out unsigned and is signed below.
     { command: gradlew, args: ["assembleDebug", "assembleRelease"], cwd: join("frontend", "android") },
   ]
-  for (const { command, args, cwd, env: stepEnv = env, after } of steps) {
-    let ok = await runApkBuildStep(command, args, cwd, stepEnv)
-    if (ok && after) {
-      try { after() } catch (e) { appendFileSync(ANDROID_BUILD_LOG, `Couldn't adjust the generated Android files: ${e.message}\n`); ok = false }
+  try {
+    for (const { command, args, cwd, env: stepEnv = env, after } of steps) {
+      const logStart = statSync(ANDROID_BUILD_LOG).size
+      let ok = await runApkBuildStep(command, args, cwd, stepEnv)
+      if (ok && after) {
+        try { await after() } catch (e) { appendFileSync(ANDROID_BUILD_LOG, `Couldn't adjust the generated Android files: ${e.message}\n`); ok = false }
+      }
+      if (!ok) {
+        // The one common cause worth naming outright: a JDK older than the
+        // build targets — the human installs it; anything else is the code's
+        // to fix (see queueAndroidBuildFix()).
+        const stepOutput = readFileSync(ANDROID_BUILD_LOG).subarray(logStart).toString("utf-8")
+        const needs = stepOutput.match(/invalid (?:source|target) release: (\d+)/)?.[1]
+        const reason = needs
+          ? `the build needs JDK ${needs}, but it ran with ${javaHome || "the java on PATH"} — install JDK ${needs}`
+          : `"${command} ${args.join(" ")}" failed`
+        ANDROID_APK = { state: "failed", error: `${reason} — see ${ANDROID_BUILD_LOG}`, ...(needs ? {} : { fixable: buildErrorExcerpt(stepOutput) }) }
+        warn(`Android APK build failed: ${reason} — see ${ANDROID_BUILD_LOG}.`)
+        appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `The Android APK build failed: ${reason}. Full output: ${resolve(ANDROID_BUILD_LOG)}`, status: "addressed" })
+        return
+      }
     }
-    if (!ok) {
-      // The one common cause worth naming outright: a JDK older than the build targets.
-      const needs = readFileSync(ANDROID_BUILD_LOG, "utf-8").match(/invalid (?:source|target) release: (\d+)/)?.[1]
-      const reason = needs
-        ? `the build needs JDK ${needs}, but it ran with ${javaHome || "the java on PATH"} — install JDK ${needs}`
-        : `"${command} ${args.join(" ")}" failed`
-      ANDROID_APK = { state: "failed", error: `${reason} — see ${ANDROID_BUILD_LOG}` }
-      warn(`Android APK build failed: ${reason} — see ${ANDROID_BUILD_LOG}.`)
-      appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `The Android APK build failed: ${reason}. Full output: ${resolve(ANDROID_BUILD_LOG)}`, status: "addressed" })
-      return
-    }
+  } finally {
+    lanHttp.restore()
   }
 
   const outputs = join("frontend", "android", "app", "build", "outputs", "apk")
@@ -3825,7 +4525,7 @@ async function buildAndroidApk() {
     warn(`Release APK not produced: ${releaseError}.`)
   }
 
-  const backendProblems = lanIp ? await checkApkBackendAccess(lanEnv) : []
+  const backendProblems = lanIp ? await apkBackendProblems(ANDROID_WEB_DIR, lanIp, lanEnv) : []
   ANDROID_APK = {
     state: "ready",
     builtAt: new Date().toISOString(),
@@ -3855,6 +4555,12 @@ async function buildAndroidApk() {
       ...(backendProblems.length
         ? [`⚠ But the app won't be able to use the backend: ${backendProblems.join(" Also, ")}`]
         : lanIp ? [`✓ Checked: the backend answers at that address and allows the app's origin.`] : []),
+      ...(iconProblem ? [`⚠ App icon: ${iconProblem}.`] : []),
+      ...(lanHttp.blocked === "release"
+        ? [`⚠ The release APK follows this project's HTTPS-only network policy, so it can't reach the backend over plain HTTP — test on the phone with the debug APK.`]
+        : lanHttp.blocked === "all"
+          ? [`⚠ The app's manifest forbids plain HTTP (usesCleartextTraffic="false"), so neither APK can reach the backend on this computer.`]
+          : []),
       `Both builds still point at this computer's backend over plain HTTP — fine for testing on your own phones, not a store-ready release (that needs the backend deployed, over HTTPS).`,
     ].join("\n"),
     status: "addressed",
@@ -3927,7 +4633,7 @@ async function buildIosApp() {
     return
   }
 
-  if (IOS_APP?.state === "ready" && buildUpToDate(IOS_BUILD_STATE, buildFingerprint(await lanIpAddress()), [IOS_APP.simulatorZip])) {
+  if (IOS_APP?.state === "ready" && !appIconsStale("ios") && buildUpToDate(IOS_BUILD_STATE, buildFingerprint(await lanIpAddress()), [IOS_APP.simulatorZip])) {
     log("iOS build is up to date with the code — not rebuilding.")
     return
   }
@@ -3955,6 +4661,8 @@ async function buildIosApp() {
   if (lanIp) {
     try { allowLanHttpInIosBuild() } catch (e) { return fail(e.message) }
   }
+  const iconProblem = await generateAppIcons("ios")
+  if (iconProblem) appendFileSync(IOS_BUILD_LOG, `App icon: ${iconProblem}\n`)
   const appDir = resolve("frontend", "ios", "App")
   const container = existsSync(join(appDir, "App.xcworkspace"))
     ? ["-workspace", join(appDir, "App.xcworkspace")]
@@ -3996,7 +4704,7 @@ async function buildIosApp() {
     testflight = uploaded ? { state: "uploaded" } : { state: "failed", error: `${archived ? "the upload" : "the archive"} failed — see ${IOS_BUILD_LOG}` }
   }
 
-  const backendProblems = lanIp ? await checkApkBackendAccess(lanEnv, "capacitor://localhost") : []
+  const backendProblems = lanIp ? await apkBackendProblems(join("frontend", "ios", "App", "App", "public"), lanIp, lanEnv, "capacitor://localhost") : []
   IOS_APP = { state: "ready", builtAt: ts(), lanIp, simulatorZip, testflight, testflightConfigured: Boolean(cfg), backendProblems }
   recordBuild(IOS_BUILD_STATE, buildFingerprint(lanIp)) // after the build — it edits Info.plist itself
   log(`iOS Simulator build ready: ${simulatorZip}`)
@@ -4013,6 +4721,7 @@ async function buildIosApp() {
           : `For a real iPhone: add your App Store Connect API key to orchestrator.config.json — "ios": { "teamId", "ascKeyId", "ascIssuerId", "ascKeyPath" } (Apple Developer account required; keep the .p8 key file outside the project) — and every build is uploaded to TestFlight too.`,
       lanIp ? `The app talks to the backend on this computer, at ${lanIp} — the phone (or simulator) must be on the same network, with this computer on.` : `No local-network address was found, so the app calls localhost.`,
       ...(backendProblems.length ? [`⚠ But the app won't be able to use the backend: ${backendProblems.join(" Also, ")}`] : lanIp ? [`✓ Checked: the backend answers at that address and allows the iOS app's origin.`] : []),
+      ...(iconProblem ? [`⚠ App icon: ${iconProblem}.`] : []),
     ].join("\n"),
     status: "addressed",
   })
@@ -4077,6 +4786,51 @@ function queueMobileBackendFix() {
   return true
 }
 
+// The lines of a failed build step's output that say what broke — Gradle's
+// "What went wrong" section, else the error lines (tsc, Vite, ...), else the
+// tail — capped, since it goes into one backlog line.
+function buildErrorExcerpt(output) {
+  const nonEmpty = (text) => text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  const wentWrong = output.match(/\* What went wrong:([\s\S]*?)(?:\n\* Try:|$)/)?.[1]
+  const lines = nonEmpty(output)
+  const picked = wentWrong ? nonEmpty(wentWrong) : lines.filter((l) => /\berror\b/i.test(l)).slice(-15)
+  const excerpt = (picked.length ? picked : lines.slice(-15)).join(" ")
+  return excerpt.length > 1500 ? `${excerpt.slice(0, 1500)}…` : excerpt
+}
+
+// When the APK build fails on the project's code or config (not a missing
+// toolchain or JDK — those are the human's), that's a fix task, run through
+// the normal pipeline right away; the APK is rebuilt afterwards. Confirmed
+// live: a manifest merge failure was only posted to the Chat, the backlog
+// was empty, and the orchestrator stood by with "nothing more to build".
+// Capped like the CORS fix. Returns true if it added a task.
+const ANDROID_FIX_STATE = `${STATE_DIR}/android-build-fix.json`
+const ANDROID_FIX_TASK_TITLE = "Fix the Android APK build"
+function queueAndroidBuildFix() {
+  let state = {}
+  try { state = JSON.parse(readFileSync(ANDROID_FIX_STATE, "utf-8")) } catch {}
+  mkdirSync(STATE_DIR, { recursive: true })
+  if (ANDROID_APK?.state !== "failed" || !ANDROID_APK.fixable) {
+    if (ANDROID_APK?.state === "ready" && state.fixRounds) writeFileSync(ANDROID_FIX_STATE, JSON.stringify({ fixRounds: 0 }, null, 2))
+    return false
+  }
+  if (readFileSync(BACKLOG_FILE, "utf-8").split("\n").some((l) => /^\s*-\s*\[ \]/.test(l) && l.includes(ANDROID_FIX_TASK_TITLE))) return false // already queued
+  const fixRounds = state.fixRounds || 0
+  if (fixRounds >= 2) {
+    if (!state.toldHuman) {
+      appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `⚠ The Android APK build still fails after ${fixRounds} fix tasks: ${ANDROID_APK.error} — not adding another one automatically; send a note if you want it retried.`, status: "addressed" })
+      writeFileSync(ANDROID_FIX_STATE, JSON.stringify({ fixRounds, toldHuman: true }, null, 2))
+    }
+    return false
+  }
+  const text = readFileSync(BACKLOG_FILE, "utf-8")
+  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${ANDROID_FIX_TASK_TITLE} — the orchestrator's APK build (npm run build → cap sync android → gradlew assembleDebug assembleRelease) failed; fix the cause in the project's code or Android config without weakening its security settings. Errors: ${ANDROID_APK.fixable.replace(/\|/g, "/")} — full output in ${ANDROID_BUILD_LOG} | scope: frontend,qa,security\n`)
+  writeFileSync(ANDROID_FIX_STATE, JSON.stringify({ fixRounds: fixRounds + 1 }, null, 2))
+  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The Android APK build failed — added a backlog task to fix it; it runs now, and the APK is rebuilt afterwards.`, status: "addressed" })
+  log("The Android APK build failed — added a fix task to the backlog.")
+  return true
+}
+
 // At startup: what the build menus show before this run builds anything —
 // the APKs / Simulator build an earlier run left in dist/, or "not built
 // yet". Without this, a project targeting Android had no build button at
@@ -4116,7 +4870,7 @@ async function standByUntilNewTask() {
   // since that may have changed the code.
   await buildAndroidApk()
   await buildIosApp()
-  if (queueMobileBackendFix()) return // the backend blocks the app — fixed as a task first
+  if (queueAndroidBuildFix() || queueMobileBackendFix()) return // a broken build, or the backend blocks the app — fixed as a task first
   while (!getNextBacklogTask()) {
     const pendingCount = readChatLog().filter((e) => e.from === "human" && e.status === "pending").length
     const idleEvent = pendingCount ? "orchestrator-idle-notes-pending" : "orchestrator-idle"
@@ -4160,7 +4914,7 @@ async function standByUntilNewTask() {
     if (!getNextBacklogTask()) { // a new task rebuilds when the backlog is done again
       await buildAndroidApk()
       await buildIosApp()
-      queueMobileBackendFix() // a queued fix task ends this loop
+      if (!queueAndroidBuildFix()) queueMobileBackendFix() // a queued fix task ends this loop
     }
   }
 }
@@ -4457,6 +5211,8 @@ async function main() {
     // that just got scaffolded THIS task, and self-heals one that crashed
     // since the last task, without waiting for a restart.
     ensureBackendServicesRunning().then(() => ensureBackendSeeded()).catch(() => {})
+    // Before planning — the planner reads the design too.
+    await syncFigmaBeforeTask()
 
     if (!existsSync(REPORTS_DIR)) mkdirSync(REPORTS_DIR, { recursive: true })
 
@@ -4624,6 +5380,14 @@ async function main() {
       saveTaskState(task.slug, state)
     }
 
+    // From the first agent on, not only from verification: agents check their
+    // work live (a curl signup through the gateway) against whatever the
+    // running services use. Confirmed live: a Backend Agent's live check
+    // signed up two test users in the human's own database, because the
+    // services only moved to the verification one when QA started. Switched
+    // back in the verification step's finally below.
+    await switchToVerificationDb()
+
     // ── Step: Frontend ──────────────────────────────────────────────────────
     if (inScope(task, "frontend")) {
       emitEvent("agent-start", "frontend")
@@ -4643,6 +5407,7 @@ async function main() {
         label: "Frontend Agent",
         agentKey: "frontend",
       })
+      noteFigmaBuild(task, reports.fe)
     } else {
       emitEvent("agent-skip", "frontend")
       logSkip("Frontend Agent", "out of scope for this task")
@@ -4710,9 +5475,11 @@ async function main() {
     // Bring the live dev server in line with whatever the Frontend Agent
     // just installed BEFORE QA looks at it — awaited here, not left to the
     // health poller's settle delay, so QA's live smoke check runs against a
-    // server started on the final dependency set.
+    // server started on the final dependency set. Restarted outright when the
+    // Frontend Agent ran: its edits may never have reached the server's module
+    // cache (see startOrReuseFrontendDevServer).
     if (qaInScope) {
-      await ensureFrontendDevServerRunning().catch(() => {})
+      await ensureFrontendDevServerRunning({ restart: inScope(task, "frontend") }).catch(() => {})
       // Services scaffolded during THIS task weren't there at the loop's
       // start-of-task call — start them now so QA (and the gate after it)
       // see the real system, not a port someone else holds.
@@ -4720,6 +5487,7 @@ async function main() {
     }
     const liveGatePath = reports.qa.replace(/-qa\.md$/, "") + "-live-gate.md"
     const secretScanPath = reports.qa.replace(/-qa\.md$/, "") + "-secret-scan.md"
+    const apiDocsPath = reports.qa.replace(/-qa\.md$/, "") + "-api-docs.md"
 
     // Verification (QA + Security + the live gate) runs in a loop: a
     // finding is sent back to the agents that own the broken code, the
@@ -4729,19 +5497,45 @@ async function main() {
     // left to show (there was no process to answer), and the human was
     // implicitly expected to fix agent-written code by hand.
     const MAX_AUTO_FIX_ROUNDS = 2
+    // A report that starts failing only after the regular rounds are used up
+    // (or after the human's own re-check) has never reached a fixer. Confirmed
+    // live: Security's first finding appeared on the re-check after round 2
+    // and went straight to the human — no agent ever saw it. Such a report
+    // gets its own automatic round, capped so a run can't loop forever.
+    const MAX_EXTRA_FIX_ROUNDS = 2
+    let extraFixRounds = 0
+    // Per finding, not per report path. Confirmed live: QA's re-check after
+    // round 2 found two new dependency advisories, but the QA report's path
+    // had already gone to the fixers (with an older, unrelated finding), so
+    // the new ones went straight to the human — no agent ever saw them.
+    const findingsSentToFixers = new Set()
     let triedEnvironmentRestart = false
-    // Against the verification database, never the human's — and always
-    // back to the regular one afterwards, however verification ends.
+    // Set when a fix round changed no file: re-verifying the same code
+    // would fail the same way, so the next pass goes straight to the human.
+    let unchangedFailure = null
+    // Against the verification database, never the human's — reset here so
+    // verification starts from seeded data only, not what the implementing
+    // agents left — and always back to the regular one afterwards, however
+    // verification ends.
     await switchToVerificationDb()
     try {
       for (let round = 0; ; round += 1) {
         try {
+          if (unchangedFailure) {
+            const same = unchangedFailure
+            unchangedFailure = null
+            throw same
+          }
           await runVerification()
           break
         } catch (e) {
           if (!(e instanceof AgentBlockedError)) throw e
           parallelActiveKeys = null
-          const findings = collectVerificationFindings([reports.qa, reports.security, liveGatePath, secretScanPath])
+          const verificationReports = [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath]
+          const findings = collectVerificationFindings(verificationReports)
+          const failedReports = failedVerificationReports(verificationReports)
+          const failedFindingKeys = failedReports.flatMap((p) => findingKeys(readFileSync(p, "utf-8")).map((k) => `${p}\n${k}`))
+          const unseenFailure = failedFindingKeys.some((k) => !findingsSentToFixers.has(k))
           let choice = "f"
           // Findings about the running environment (a port held by another
           // project, a stale process) aren't in anyone's code — restarting the
@@ -4755,6 +5549,10 @@ async function main() {
             round -= 1
             warn(`Verification failed on what looks like an environment problem (ports / stale services) — restarting every service and re-checking before involving the agents.`)
             emitEvent("environment-restart", "orchestrator", "Environment problem — restarting the services and checking again")
+          } else if (round >= MAX_AUTO_FIX_ROUNDS && unseenFailure && extraFixRounds < MAX_EXTRA_FIX_ROUNDS) {
+            extraFixRounds += 1
+            warn(`Verification found problems no agent has seen yet (${e.message}) — sending them to the agents to fix before asking you.`)
+            emitEvent("verification-failed", "orchestrator", "New findings — sending the task back for fixes")
           } else if (round >= MAX_AUTO_FIX_ROUNDS) {
             printRed(`Verification still fails after ${round} automatic fix round(s): ${e.message}`)
             emitEvent("attention-needed", "orchestrator", `Verification still fails after ${round} fix round(s) — your decision is needed`)
@@ -4795,13 +5593,31 @@ async function main() {
             emitEvent("verification-failed", "orchestrator", "Verification found problems — sending the task back for fixes")
           }
           if (choice === "f") {
-            const fixed = await runFixRound(round + 1, findings)
+            for (const k of failedFindingKeys) findingsSentToFixers.add(k)
+            const fixRound = round + 1
+            const before = workTreeFingerprint()
+            const fixed = await runFixRound(fixRound, findings)
+            if (fixed === null) {
+              warn(`Fix round ${fixRound}: no agent in this task's scope can fix these findings — asking you instead.`)
+              round = Math.max(round, MAX_AUTO_FIX_ROUNDS - 1)
+              unchangedFailure = new AgentBlockedError(`${e.message} (no agent in this task's scope owns these findings)`)
+              continue
+            }
             // An agent that says it can't fix without a human decision —
             // don't burn the remaining automatic rounds on that.
             if (!fixed) round = Math.max(round, MAX_AUTO_FIX_ROUNDS - 1)
+            // No fixer changed a file (confirmed live: every one answered
+            // "I changed nothing — not in my area") — the code under test is
+            // the code that just failed.
+            if (before && before === workTreeFingerprint()) {
+              warn(`Fix round ${fixRound}: no agent changed a file — re-checking the same code would fail the same way, so asking you instead.`)
+              round = Math.max(round, MAX_AUTO_FIX_ROUNDS - 1)
+              unchangedFailure = new AgentBlockedError(`${e.message} (the last fix round changed no file)`)
+              continue
+            }
           }
           // Fresh verification: every report reruns, against restarted services.
-          for (const p of [reports.qa, reports.security, liveGatePath, secretScanPath]) {
+          for (const p of [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath]) {
             for (const f of [p, `${p}.blocked.md`]) if (existsSync(f)) rmSync(f)
           }
           await restartServicesForRecheck()
@@ -4813,8 +5629,15 @@ async function main() {
     }
 
     async function runVerification() {
+    // High/critical advisories with a non-breaking fix are fixed here, by the
+    // orchestrator, before QA audits. Confirmed live: QA (test files only)
+    // couldn't touch a lockfile, and every service agent in two fix rounds
+    // left it alone — a mechanical `npm audit fix` no one ran.
+    const dependencyFixes = await fixDependencyAdvisories(["frontend", ...BACKEND_SERVICE_KEYS.map((k) => `backend/${k}`)])
+    if (dependencyFixes.length) await restartServicesForRecheck()
     // Secrets in any file git would commit — checked first (it's quick), but
     // reported after QA/Security ran, so one fix round gets everything.
+    redactReportsOnDisk() // the orchestrator's own files first — no agent can own those
     const secretLeaks = findSecretsOutsideGitignore()
     ensureDirFor(secretScanPath)
     writeFileSync(secretScanPath, secretLeaks.length
@@ -4831,7 +5654,11 @@ async function main() {
           `STATUS: BLOCKED`,
         ].join("\n")
       : `# Secret scan — PASS\n\nNo secrets in any file git would commit.\n\nFINDINGS: 0\nSTATUS: DONE\n`)
-    const liveFrontendUrl = (await isOurFrontendAt(FRONTEND_DEV_URL)) ? FRONTEND_DEV_URL : null
+    // Every endpoint of the services this task touched has its behavior written down.
+    const apiDocGaps = findApiBehaviorGaps(BACKEND_SERVICE_KEYS.filter((k) => inScope(task, k)))
+    ensureDirFor(apiDocsPath)
+    writeFileSync(apiDocsPath, apiBehaviorReport(apiDocGaps))
+    const liveFrontendUrl = (await isOurFrontendUp(FRONTEND_DEV_URL)) ? FRONTEND_DEV_URL : null
     // Only meaningful when BOTH are actually running this task — if one is
     // out of scope, the other is genuinely solo and gets its own ordinary
     // single-key event exactly as before.
@@ -4855,8 +5682,13 @@ async function main() {
             `Run validation across frontend, all in-scope backend services, and e2e.`,
             liveFrontendUrl
               ? `Live frontend dev server (the one the human is looking at): ${liveFrontendUrl} — run the Live Smoke Check (Step 6b) against THIS url.`
-              : `Live frontend dev server: not reachable — report Live Smoke Check as "not run — dev server down" and treat it as a Finding.`,
+              // Not a Finding: no agent can fix a server the orchestrator
+              // runs, so counting it only bought fix rounds that changed
+              // nothing. Naming the URL keeps QA (and the human reading
+              // the report) from guessing Vite's default 5173.
+              : `Live frontend dev server: ${FRONTEND_DEV_URL} didn't answer (3 tries, 8s each) — report Live Smoke Check as "not run — ${FRONTEND_DEV_URL} didn't answer" as a WARNING line, not a Finding: don't count it and don't let it make the status BLOCKED.`,
             backendServicesLiveSummary(),
+            ...dependencyFixes.map((f) => `The orchestrator ran \`npm audit fix\` (no --force) in ${f} before this check — its package-lock.json change is expected.`),
             ...REPORT_CONTRACT_LINES(reports.qa),
           ].join("\n"),
           outputFile: reports.qa,
@@ -4915,6 +5747,11 @@ async function main() {
       printRed(`Secret scan: ${secretLeaks.length} secret(s) in files git would commit — see ${secretScanPath}`)
       throw new AgentBlockedError(`Secret scan found ${secretLeaks.length} secret(s) in files git would commit — see ${secretScanPath}`)
     }
+    if (apiDocGaps.length) {
+      const services = apiDocGaps.map((g) => g.key).join(", ")
+      printRed(`API behavior docs out of step with the contract for ${services} — see ${apiDocsPath}`)
+      throw new AgentBlockedError(`API behavior docs are out of step with the contract for ${services} — see ${apiDocsPath}`)
+    }
     }
 
     // One fix round: every agent whose area a finding points at gets the
@@ -4924,12 +5761,14 @@ async function main() {
     // can't pass without it. Returns false if any fixer reported BLOCKED.
     async function runFixRound(fixRound, findings) {
       const targets = fixTargetsFor(findings)
+      // null = no agent in this task could take any of it — the caller asks the human.
+      if (targets.length === 0) return null
       log(`Fix round ${fixRound}: sending the findings to ${targets.map((t) => t.label).join(", ")}.`)
       let allOk = true
       // One cue per category (like the normal flow's single combined
       // backend start), queued in order by the dashboard — not one
       // "backend agent" line per service, back to back.
-      const backendKeys = targets.filter((t) => t.agentKey !== "frontend").map((t) => t.agentKey)
+      const backendKeys = targets.filter((t) => !["frontend", "docs", "security"].includes(t.agentKey)).map((t) => t.agentKey)
       if (targets.some((t) => t.agentKey === "frontend")) emitEvent("agent-start", "frontend", `Fix round ${fixRound}: Frontend Agent fixing its findings`)
       if (backendKeys.length) emitEvent("agent-start", "backend", `Fix round ${fixRound}: Backend fixing ${backendKeys.join(", ")}`, backendKeys)
       await Promise.all(targets.map(async (t) => {
@@ -4947,6 +5786,7 @@ async function main() {
               `FIX ROUND ${fixRound}. Verification of this task failed — QA, Security and/or the orchestrator's own live check of the running app found the problems below.`,
               `Fix every one that is in your area (${t.area}). Leave the others alone — other agents get the same list for their areas.`,
               `If none of them is in your area, change nothing and say so.`,
+              `A dependency advisory (npm audit) for a package in your area is yours: run \`npm audit fix\` in your directory (never --force), then your tests. One that only a breaking (major) upgrade fixes: leave it and end STATUS: BLOCKED, naming the upgrade to decide on.`,
               `Don't start or restart dev servers — the orchestrator restarts every service on the fixed code before re-verifying.`,
               `Run your own tests/build for what you changed. End with exact line: STATUS: DONE — or STATUS: BLOCKED only if a fix genuinely needs a human decision (say what decision).`,
               ``,
@@ -4957,6 +5797,7 @@ async function main() {
             doneMarker: "STATUS: DONE",
             label: `${t.label} (fix round ${fixRound})`,
             agentKey: t.agentKey,
+            operation: t.operation,
           })
         } catch (err) {
           if (!(err instanceof AgentBlockedError)) throw err
@@ -4967,23 +5808,49 @@ async function main() {
       return allOk
     }
 
+    // Agents in this task's Scope-Agents, plus an out-of-scope service only
+    // when a finding names a file inside it. A service merely named isn't a
+    // target — confirmed live: a gateway task's missing-contract finding
+    // listed every service's stub, went to auth-service (not in scope),
+    // which rightly changed nothing. But a real bug in an out-of-scope
+    // service then had no one to fix it — confirmed live: QA traced a CORS
+    // block to backend/api-gateway/api/lib/config.ts, the round went to
+    // frontend + auth-service, neither changed a file, and the run stopped.
+    // More than two such services is a list, not a pointer — ignored.
     function fixTargetsFor(findings) {
       const text = findings.toLowerCase()
       const targets = []
       const frontendHit = /frontend\/|\.tsx\b|console\.error|uncaught error|blank page|localhost:5173/.test(text)
-      const backendHits = BACKEND_SERVICE_KEYS.filter((key) => {
+      const scopedBackends = BACKEND_SERVICE_KEYS.filter((k) => inScope(task, k))
+      const backendHits = scopedBackends.filter((key) => {
         const port = BACKEND_PORTS[camelKey(key)]
         return text.includes(`backend/${key}`) || text.includes(key) || (port && text.includes(`:${port}`))
       })
+      const outOfScopeFileHits = BACKEND_SERVICE_KEYS.filter((k) => !inScope(task, k) && text.includes(`backend/${k}/`))
+      if (outOfScopeFileHits.length <= 2) backendHits.push(...outOfScopeFileHits)
       // Nothing points anywhere specific — everyone in scope looks.
-      const useFrontend = frontendHit || backendHits.length === 0
-      const useBackends = backendHits.length ? backendHits : BACKEND_SERVICE_KEYS.filter((k) => inScope(task, k))
+      const useFrontend = inScope(task, "frontend") && (frontendHit || backendHits.length === 0)
+      const useBackends = backendHits.length ? backendHits : scopedBackends
       if (useFrontend && existsSync(join("frontend", "package.json"))) {
         targets.push({ label: "Frontend Agent", agentKey: "frontend", systemPrompt: "agents/frontend/CLAUDE.md", reportPath: reports.fe, area: "frontend/", extraInput: [`Task id: ${tickets.frontend.id}`, designSourceGuidance()].filter(Boolean) })
       }
       for (const key of useBackends) {
         const ck = camelKey(key)
-        targets.push({ label: `Backend Agent — ${key}`, agentKey: key, systemPrompt: "agents/backend/CLAUDE.md", reportPath: reports[ck], area: `backend/${key}/`, extraInput: [`Task id: ${tickets[ck].id}`, `Service: ${key}`, `Port: ${BACKEND_PORTS[ck]}`, `API contract: ${API_CONTRACTS[ck]}`] })
+        targets.push({ label: `Backend Agent — ${key}`, agentKey: key, systemPrompt: "agents/backend/CLAUDE.md", reportPath: reports[ck], area: `backend/${key}/ and ${API_CONTRACTS[ck]}`, extraInput: [`Task id: ${tickets[ck].id}`, `Service: ${key}`, `Port: ${BACKEND_PORTS[ck]}`, `API contract: ${API_CONTRACTS[ck]}`] })
+      }
+      // No implementing agent may write .doc/, .rule/ or AGENTS.md (the plan
+      // parks such changes under Open Questions), so a finding asking for one
+      // used to stop every run at the human. Confirmed live: QA counted the
+      // plan's unapplied architecture.md change-log entry and database-rules.md
+      // note; the fixers rightly changed nothing. The orchestrator applies them.
+      // tests/security/ is the Security Agent's alone — without this a finding
+      // there (e.g. the secret scan flagging one of its fixtures) went to
+      // agents that may not write it, and the run stopped at the human.
+      if (inScope(task, "security") && /(?:^|[^\w])(?:docs\/)?tests\/security\//.test(text)) {
+        targets.push({ label: "Security Agent", agentKey: "security", systemPrompt: "agents/security/CLAUDE.md", reportPath: reports.security, area: "tests/security/ and docs/tests/security/ — the security tests you wrote; don't re-audit", extraInput: [`Task id: ${tickets.security.id}`] })
+      }
+      if (/(?:^|[^\w.])\.(?:doc|rule)\/|\bagents\.md\b/.test(text)) {
+        targets.push({ label: "Orchestrator (docs)", agentKey: "docs", operation: "planning-revise", systemPrompt: "agents/orchestrator/CLAUDE.md", reportPath: reports.qa.replace(/-qa\.md$/, "-docs.md"), area: ".doc/, .rule/ and AGENTS.md only — apply the documentation change the finding asks for, as the approved plan describes it; never touch code, tests or agents/", extraInput: [] })
       }
       return targets
     }
@@ -5325,6 +6192,7 @@ Plan requirements:
 - Open Questions section: each question gets exactly ONE answer line, formatted "- Recommended: <answer>". Do not add a second line repeating/labeling that same answer again (e.g. a further "Recommended answer: ..." bullet) — one line per question, period.
 - Do NOT write a "*HUMAN ANSWER:*" line on this draft — you have not received any human review yet. Older plans in .plan/ may show that line because a real human typed a real answer during their review; it is a record of that event, not boilerplate to reproduce.
 - Scope-Agents metadata field is load-bearing: the orchestrator will run ONLY the agents you list there (plus qa unless you deliberately omit it). Get this right — cross-check it against your own Risks section before finalizing (a backend service flagged as a risk there must be included even if you also wrote "no new endpoints expected").
+- Every step belongs to an agent in Scope-Agents. Never assign a step to the orchestrator (you): nothing runs it, so its deliverables are never made. A change to a file no agent may write (.doc/, .rule/, AGENTS.md) goes under Open Questions as a doc change, never in Steps or Validation — the orchestrator applies it if verification flags it.
 ${userInstructions ? `\nUser instructions for this run:\n${userInstructions}` : ""}`
 
   const rawStdout = await launchLlm({
@@ -5493,12 +6361,65 @@ function ensureDirFor(filePath) {
 // Pulls "1:30pm (Asia/Jerusalem)" out of the CLI's own "You've hit your
 // session limit · resets 1:30pm (Asia/Jerusalem)" line, so the dashboard can
 // show it without the human having to go dig through terminal scrollback.
+// A weekly limit puts a date in front ("resets Nov 5, 1am (Asia/Jerusalem)")
+// — kept as part of the value, not dropped.
 function extractSessionLimitReset(text) {
   // Minutes are optional — the CLI says "resets 5pm" as often as "resets
   // 1:30pm"; requiring ":MM" silently dropped the reset time whenever it
   // landed on the hour (confirmed live: "resets 5pm (Asia/Jerusalem)").
-  const m = text && text.match(/resets?\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)(?:\s*\([^)]*\))?)/i)
+  const m = text && text.match(/resets?\s+((?:[a-z]{3,9}\.?\s+\d{1,2},?\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)(?:\s*\([^)]*\))?)/i)
   return m ? m[1] : null
+}
+
+// "session" / "weekly" / "usage" / ... from "You've hit your weekly limit",
+// so the human is told which limit it is — they need different responses.
+function extractLimitName(text) {
+  const m = text && text.match(/hit your (\w+) limit/i)
+  return m ? m[1].toLowerCase() : null
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+// When to resume on our own: the next time the clock reads "5pm" / "1:30pm"
+// (or "Nov 5, 1am") in the CLI's own time zone, plus a margin so the limit
+// has really reset. Wall-clock fields are compared as if UTC, which is exact
+// except across a DST change — off by an hour at most, on a wait that the
+// margin and Continue both cover.
+const AUTO_RESUME_MARGIN_MS = 2 * 60 * 1000
+function resumeTimeFromReset(resetsAt, now = new Date()) {
+  const m = resetsAt && resetsAt.match(/^(?:([a-z]{3,9})\.?\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?/i)
+  if (!m) return null
+  const [, monthName, day, hourText, minuteText, meridiem, timeZone] = m
+  const month = monthName ? MONTHS.indexOf(monthName.slice(0, 3).toLowerCase()) : -1
+  if (monthName && month === -1) return null
+  const hour = (Number(hourText) % 12) + (meridiem.toLowerCase() === "pm" ? 12 : 0)
+  const minute = Number(minuteText || 0)
+  let p
+  try {
+    p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: timeZone || undefined, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" })
+      .formatToParts(now).map((part) => [part.type, Number(part.value)]))
+  } catch {
+    return null // a time zone this Node build doesn't know
+  }
+  const nowWall = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second)
+  let target = Date.UTC(p.year, month === -1 ? p.month - 1 : month, month === -1 ? p.day : Number(day), hour, minute)
+  // Just past it (the message arrived late) means now, not tomorrow / next year.
+  if (target - nowWall < -10 * 60 * 1000) {
+    target = month === -1
+      ? target + 24 * 3600 * 1000
+      : Date.UTC(p.year + 1, month, Number(day), hour, minute) // "resets Jan 2" seen on Dec 30
+  }
+  return new Date(now.getTime() + Math.max(0, target - nowWall) + AUTO_RESUME_MARGIN_MS)
+}
+
+// Past this, waiting isn't the answer (a weekly limit can be days away) —
+// the human is pointed at switching account instead. Auto-resume still arms.
+const LONG_LIMIT_WAIT_MS = 6 * 3600 * 1000
+
+function formatResumeAt(resumeAt, now = new Date()) {
+  return resumeAt.toDateString() === now.toDateString()
+    ? resumeAt.toLocaleTimeString()
+    : resumeAt.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
 }
 
 // The one pending "session limit — press Continue" question, shared by every
@@ -5521,7 +6442,8 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     return runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation, retry: { attempt: attempt + 1, sessionId, kind } })
   }
   const resetsAt = kind === "SESSION_LIMIT" ? extractSessionLimitReset(raw) : null
-  const reason = (BLOCK_REASONS[kind] || BLOCK_REASONS.FAILED) + (resetsAt ? ` Resets ${resetsAt}.` : "")
+  const limitName = kind === "SESSION_LIMIT" ? extractLimitName(raw) : null
+  const reason = (limitName ? `LLM ${limitName} limit hit.` : BLOCK_REASONS[kind] || BLOCK_REASONS.FAILED) + (resetsAt ? ` Resets ${resetsAt}.` : "")
 
   const statusPath = `${outputFile}.blocked.md`
   ensureDirFor(statusPath)
@@ -5546,16 +6468,22 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
   // writeAgentStatus() wrote, and under Electron there's no terminal at all
   // for printRed() to reach.
   writeAgentStatus(agentKey, `❌ ${label}: BLOCKED — ${reason}`)
-  emitEvent(kind === "SESSION_LIMIT" ? "session-limit" : "attention-needed", agentKey, reason)
+  // One limit, one announcement — the agents that hit it while its question
+  // is already pending join that wait quietly. Confirmed live: four parallel
+  // agents meant "session limit reached" spoken four times, one question.
+  if (!(kind === "SESSION_LIMIT" && sessionLimitWait)) {
+    emitEvent(kind === "SESSION_LIMIT" ? "session-limit" : "attention-needed", agentKey, reason)
+  }
 
   // A structured field (not just the free-text `message`, which the very
   // next routine output line will overwrite) so the dashboard can show a
   // stable "resets at X" banner for as long as this block is actually
   // active — cleared right below once the human responds and the retry
   // actually starts.
-  if (kind === "SESSION_LIMIT") {
+  const resumeAt = kind === "SESSION_LIMIT" ? resumeTimeFromReset(resetsAt) : null
+  if (kind === "SESSION_LIMIT" && !sessionLimitWait) {
     const status = readStatus()
-    status.sessionLimit = { resetsAt, since: new Date().toISOString() }
+    status.sessionLimit = { limitName, resetsAt, resumeAt: resumeAt?.toISOString() || null, since: new Date().toISOString() }
     writeStatus(status)
   }
 
@@ -5583,12 +6511,36 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     // live: one limit, five Continue presses. The first one asks; the others
     // wait on that same answer, and one Continue resumes them all.
     if (!sessionLimitWait) {
+      // Continue always works; with auto-resume on (the dashboard's switch),
+      // the same question is also answered on its own once the limit resets.
+      // Checked every 30s against the wall clock, not one long setTimeout —
+      // a laptop that slept through the reset still resumes when it wakes.
+      const question = {}
+      let autoResumeTimer = null
+      const limitLabel = limitName ? `The ${limitName} limit` : "The usage limit"
+      const longWait = resumeAt && resumeAt.getTime() - Date.now() > LONG_LIMIT_WAIT_MS
+      if (longWait) {
+        const hours = Math.round((resumeAt.getTime() - Date.now()) / 3600000)
+        warn(`${limitLabel} resets ${resetsAt} — about ${hours >= 48 ? `${Math.round(hours / 24)} days` : `${hours} hours`} away. Nothing in the code to fix; to keep going sooner, log the '${llmBin()}' CLI in to another account (or turn on extra usage), then press Continue.`)
+      }
+      if (resumeAt) {
+        log(`${limitLabel} resets ${resetsAt}.${getAutoResumeAfterLimit() ? ` Resuming automatically at ${formatResumeAt(resumeAt)} — or press Continue sooner.` : " Auto-resume is off — press Continue once it has reset."}`)
+        autoResumeTimer = setInterval(() => {
+          if (Date.now() < resumeAt.getTime() || !getAutoResumeAfterLimit()) return
+          clearInterval(autoResumeTimer)
+          log("Session limit should have reset — resuming automatically.")
+          question.answer?.("")
+        }, 30 * 1000)
+      }
       sessionLimitWait = askUserInput(
         `Wait for the limit to reset${resetsAt ? ` (${resetsAt})` : ""} or switch account, then press Continue — every agent that stopped on it resumes where it left off: `,
-        { expectsText: false },
-      ).finally(() => { sessionLimitWait = null })
+        { expectsText: false, handle: question },
+      ).finally(() => {
+        clearInterval(autoResumeTimer)
+        sessionLimitWait = null
+      })
     } else {
-      log(`${label} hit the same session limit — it resumes together with the others when you press Continue.`)
+      log(`${label} hit the same limit — it resumes together with the others when you press Continue.`)
     }
     await sessionLimitWait
   } else if (kind === "NOT_INSTALLED") {
@@ -5681,7 +6633,6 @@ function buildLlmInvocation({ operation, systemPromptPath, input, outputFormat =
   if (print) args.push("--print", "--verbose")
   if (outputFormat) args.push("--output-format", outputFormat)
   if (CLAUDE_ALLOWED_TOOLS) args.push("--allowedTools", CLAUDE_ALLOWED_TOOLS)
-  if (figmaApiKey && existsSync(FIGMA_MCP_CONFIG_PATH)) args.push("--mcp-config", FIGMA_MCP_CONFIG_PATH)
   return { args, stdinText }
 }
 
@@ -5694,7 +6645,6 @@ function launchLlm({ operation, systemPromptPath, input, outputFormat = "stream-
     ...devPortEnvForAgents(),
     ...agentDbEnv(),
     ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}),
-    ...(figmaApiKey ? { FIGMA_API_KEY: figmaApiKey } : {}), // read by the Figma MCP server the agent starts
   }
   return spawnLlm(args, stdinText, { agentKey, extraEnv, timeoutMs })
 }
@@ -5712,6 +6662,15 @@ function REPORT_CONTRACT_LINES(reportPath) {
   return [
     `Your final response is saved verbatim to ${reportPath} — do NOT write that file yourself, and make your final response the COMPLETE report (every section your instructions require), not a summary pointing elsewhere.`,
     `End your final response with exactly two lines: \`FINDINGS: <number of findings in your report>\` and then \`STATUS: DONE\` (only if FINDINGS is 0) or \`STATUS: BLOCKED\` (if it is 1 or more).`,
+    // Given here, by the orchestrator, so it holds even for a project whose
+    // agents/*/CLAUDE.md predates it. Confirmed live: an older Security
+    // instruction file kept counting "change the exposed password" as a
+    // blocking finding, so the task looped through fix rounds no agent could win.
+    `FINDINGS counts only what an agent can fix in this repository. Anything only a person can do outside it — change an exposed password or key (e.g. one in git history), a cloud/hosting console setting — is not a finding: write each as its own line \`HUMAN ACTION REQUIRED: <concrete steps>\`, don't count it, and don't let it make the status BLOCKED. The orchestrator hands those to the human. This overrides anything in your instructions that says otherwise.`,
+    `Never write a secret's value into your report — name where it is ("MONGODB_URI in backend/.env.shared"). Reports are committed.`,
+    // Confirmed live: QA counted "the changes aren't committed" as a
+    // blocking finding — the orchestrator commits them itself, after this check passes.
+    `Uncommitted changes in the working tree are expected — the orchestrator commits them after verification passes. Never a finding, and never commit anything yourself.`,
   ]
 }
 
@@ -5755,7 +6714,7 @@ function appRoutesFromSource() {
 async function runLiveAppGate() {
   if (!existsSync(join("frontend", "package.json"))) return { skipped: "no frontend/ in this project" }
   await ensureFrontendDevServerRunning().catch(() => {})
-  if (!(await isOurFrontendAt(FRONTEND_DEV_URL))) {
+  if (!(await isOurFrontendUp(FRONTEND_DEV_URL))) {
     return { ok: false, results: [{ route: "/", problems: [`the frontend dev server isn't answering at ${FRONTEND_DEV_URL} (see docs/frontend-dev-server.log)`] }] }
   }
 
@@ -5809,18 +6768,88 @@ async function runLiveAppGate() {
 // The failing verification reports, verbatim (capped), as one block for the
 // fix-round agents. Only reports that actually failed — a passing QA report
 // next to a failing gate shouldn't send agents chasing nothing.
+function reportFailed(text) {
+  return /^\s*STATUS\s*:\s*BLOCKED/im.test(text)
+    || Number(text.match(/^\s*FINDINGS\s*:\s*(\d+)/im)?.[1] ?? 0) > 0
+    || /^# Live app gate — FAIL/m.test(text)
+}
+
+function failedVerificationReports(paths) {
+  return paths.filter((p) => existsSync(p) && reportFailed(readFileSync(p, "utf-8")))
+}
+
 function collectVerificationFindings(paths) {
   const parts = []
-  for (const p of paths) {
-    if (!existsSync(p)) continue
+  for (const p of failedVerificationReports(paths)) {
     const text = readFileSync(p, "utf-8")
-    const failed = /^\s*STATUS\s*:\s*BLOCKED/im.test(text)
-      || Number(text.match(/^\s*FINDINGS\s*:\s*(\d+)/im)?.[1] ?? 0) > 0
-      || /^# Live app gate — FAIL/m.test(text)
-    if (!failed) continue
     parts.push(`--- ${p} ---\n${text.length > 15000 ? text.slice(0, 15000) + "\n… (truncated)" : text}`)
   }
   return parts.join("\n\n") || "(no report text captured — rerun verification to see the details)"
+}
+
+// The findings a failing report lists, as keys that survive a rerun: the
+// headings/bullets of an agent report's "## Findings" section, or every
+// bullet of the orchestrator's own reports — with [QA-001]-style ids
+// dropped, since ids restart at 001 on every run. A report with neither
+// gives one empty key: the report path alone stands for its findings.
+function findingKeys(text) {
+  const section = text.match(/^##\s+Findings\s*$([\s\S]*?)(?=^##\s|^\s*FINDINGS\s*:|(?![\s\S]))/im)?.[1]
+    ?? (/^# (?:Live app gate|Secret scan|API behavior docs)\b/m.test(text) ? text : null)
+  if (section === null) return [""]
+  const keys = section.split("\n")
+    .filter((l) => /^\s*(?:#{3,4}\s|[-*]\s|\d+\.\s)/.test(l))
+    .map((l) => l.replace(/\[[^\]]*\]/g, "").replace(/^[\s#*\-\d.]+/, "").replace(/\s+/g, " ").trim().toLowerCase())
+    .filter(Boolean)
+  return keys.length ? [...new Set(keys)] : [""]
+}
+
+// What the agents could have changed: tracked edits plus every untracked
+// file's content (a task's new files stay untracked until its commit). The
+// orchestrator's own reports are left out — a fix round always writes one.
+// Null when git can't tell (no commits yet) — callers then assume a change.
+function workTreeFingerprint() {
+  const spec = ["--", ".", ":(exclude)docs/agent-reports", ":(exclude)docs/cost"]
+  const diff = git(["diff", "HEAD", ...spec], { maxBuffer: 256 * 1024 * 1024 })
+  const untracked = git(["ls-files", "--others", "--exclude-standard", ...spec])
+  if (diff.status !== 0 || untracked.status !== 0) return null
+  const hash = createHash("sha1").update(diff.stdout)
+  for (const f of untracked.stdout.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    hash.update(`\n${f}\n`)
+    try { hash.update(readFileSync(f)) } catch {}
+  }
+  return hash.digest("hex")
+}
+
+async function highDependencyAdvisories(dir) {
+  const out = await captureOutput("npm", ["audit", "--omit=dev", "--json"], dir)
+  try {
+    const counts = JSON.parse(out).metadata?.vulnerabilities
+    return counts ? (counts.high || 0) + (counts.critical || 0) : null
+  } catch { return null }
+}
+
+// Runs a plain `npm audit fix` (never --force — no breaking upgrades) in
+// every dir whose production dependencies have a high/critical advisory.
+// Returns the dirs whose lockfile it changed. An advisory only a major
+// upgrade fixes stays — QA reports it and the owning agent decides.
+async function fixDependencyAdvisories(dirs) {
+  const fixed = []
+  for (const dir of dirs.filter((d) => existsSync(join(d, "package-lock.json")))) {
+    const found = await highDependencyAdvisories(dir)
+    if (!found) continue
+    const lockPath = join(dir, "package-lock.json")
+    const lockBefore = readFileSync(lockPath, "utf-8")
+    log(`${dir}: npm audit finds ${found} high/critical advisor${found === 1 ? "y" : "ies"} — running npm audit fix (no --force)...`)
+    await captureOutput("npm", ["audit", "fix"], dir)
+    if (readFileSync(lockPath, "utf-8") === lockBefore) {
+      warn(`${dir}: npm audit fix changed nothing — the advisory needs a breaking upgrade; left for QA and the ${dir} agent.`)
+      continue
+    }
+    const left = await highDependencyAdvisories(dir)
+    log(`${dir}: npm audit fix done — ${left ?? "unknown number of"} high/critical left.`)
+    fixed.push(dir)
+  }
+  return fixed
 }
 
 // Before re-verifying: every backend service and the frontend restart on
@@ -5832,7 +6861,7 @@ function collectVerificationFindings(paths) {
 async function restartServicesForRecheck() {
   log("Restarting the frontend and every backend service on the current code before re-verifying...")
   await restartBackendServicesOnCurrentDb()
-  await ensureFrontendDevServerRunning().catch(() => {})
+  await ensureFrontendDevServerRunning({ restart: true }).catch(() => {})
 }
 
 async function runLiveAppGateOrThrow(reportPath) {
@@ -5929,7 +6958,6 @@ async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, ag
     ...devPortEnvForAgents(),
     ...agentDbEnv(),
     ...(agentKey ? { CLAUDE_AGENT_ROLE: agentKey } : {}),
-    ...(figmaApiKey ? { FIGMA_API_KEY: figmaApiKey } : {}), // read by the Figma MCP server the agent starts
   }
   const rawStdout = await spawnLlm(args, stdinText, { agentKey, extraEnv })
 
@@ -6068,7 +7096,10 @@ function simulateAgent(label, outputFile, doneMarker) {
 // session/usage-limit block apart from "claude not installed" or a crash.
 let lastSpawnError = null
 
-const SESSION_LIMIT_PATTERN = /hit your (?:session|usage) limit|resets?\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i
+// Any "hit your <kind> limit" — session, weekly, usage, ... Confirmed live:
+// "You've hit your weekly limit · resets Nov 5, 1am" matched neither half of
+// the old session|usage-only pattern and stopped the run as a plain failure.
+const SESSION_LIMIT_PATTERN = /hit your (?:\w+ )?limit|resets?\s+(?:[a-z]{3,9}\.?\s+\d{1,2},?\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b/i
 const AUTH_ERROR_PATTERN = /\bnot logged in\b|please run\s*`?\/login`?|invalid api key|not authenticated|please run\s*`?agent login`?|authentication required/i
 
 // The claude CLI has been observed to print its final assistant text (often
@@ -6105,6 +7136,17 @@ function printRed(msg) {
   process.stderr.write(`\x1b[91m${msg}\x1b[0m\n`)
 }
 
+function stampCallWindow(raw, startedAtMs) {
+  if (typeof raw !== "string") return raw
+  try {
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return raw
+    return JSON.stringify({ ...parsed, started_at_ms: startedAtMs, ended_at_ms: Date.now() })
+  } catch {
+    return raw
+  }
+}
+
 function spawnLlm(args, stdinText, { agentKey = "", extraEnv = {}, timeoutMs = null } = {}) {
   lastSpawnError = null
   const bin = llmBin()
@@ -6130,10 +7172,16 @@ function spawnLlm(args, stdinText, { agentKey = "", extraEnv = {}, timeoutMs = n
   const modelIdx = args.indexOf("--model")
   RUNNING_LLM_CALLS.set(callId, { agent: agentKey || "orchestrator", model: modelIdx !== -1 ? args[modelIdx + 1] : null })
 
+  // Wall-clock window of this call, stamped onto its JSON result so the task's
+  // active time can be computed later (see computeActiveMs). The CLI's own
+  // duration_ms can't be used for that: it's 0 on the recovered-response
+  // paths below, and it has no start time to merge parallel calls with.
+  const startedAtMs = Date.now()
+
   return new Promise((settle) => {
     const resolve = (value) => {
       RUNNING_LLM_CALLS.delete(callId)
-      settle(value)
+      settle((isJson || isStreamJson) ? stampCallWindow(value, startedAtMs) : value)
     }
     let child
     const directExe = process.platform === "win32" && bin === "claude" ? resolveClaudeExePath() : null
@@ -6608,6 +7656,30 @@ function keepSecretsOutOfCommit() {
   return keptOut
 }
 
+// The orchestrator's own reports are its responsibility, not an agent's:
+// any that still hold a credential (written before redactCredentials()
+// existed) are masked in place. Confirmed live: a report from before the
+// masking kept failing the secret scan, and no agent owned that file.
+function redactReportsOnDisk() {
+  const walk = (d) => {
+    let entries = []
+    try { entries = readdirSync(d, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      const p = `${d}/${e.name}`
+      if (e.isDirectory()) { walk(p); continue }
+      if (!/\.(md|txt|log|json)$/.test(e.name)) continue
+      try {
+        const text = readFileSync(p, "utf-8")
+        if (text.split("\n").some(containsCredential)) {
+          writeFileSync(p, redactCredentials(text))
+          log(`Masked a credential that an earlier report had written into ${p}.`)
+        }
+      } catch {}
+    }
+  }
+  walk(REPORTS_DIR)
+}
+
 // Every file that git WOULD commit — tracked, or new and not excluded by
 // .gitignore — scanned for secrets right where it sits, committed or not.
 // Run in every task's verification: a secret is caught the moment an agent
@@ -6647,6 +7719,93 @@ function findSecretsOutsideGitignore() {
     lines.forEach((text, i) => { if (containsCredential(text)) leaks.push({ file, line: i + 1, why: "a credential (password / private key / API key) in a file git would commit" }) })
   }
   return leaks
+}
+
+// ─── API behavior docs ────────────────────────────────────────────────────────
+// The YAML contract says what goes in and out; docs/api-behavior/ says what
+// happens in between (side effects, failure handling, auth, concurrency) —
+// written by the Backend Agent, who is the only one who knows. Only coverage
+// is checked here: every contract endpoint has a section, and no section
+// describes an endpoint the contract no longer has. Whether the prose is
+// still true is the Backend Agent's job, in the same change as the code.
+
+const apiBehaviorDocPath = (serviceKey) => `docs/api-behavior/api-behavior.${serviceKey}.md`
+
+// `/mazes/:id`, `/mazes/{mazeId}/` and `/mazes/{id}` are the same endpoint.
+const normalizeEndpoint = (method, path) =>
+  `${method.toUpperCase()} ${path.replace(/\{[^}]+\}|:\w+/g, "{}").replace(/(.)\/+$/, "$1")}`
+
+// Method + path pairs under the top-level `paths:` of an OpenAPI YAML file —
+// a line scan, not a YAML parser, which is enough for the block-style YAML
+// the agents write (paths one indent level under `paths:`, methods deeper).
+function endpointsInContract(yaml) {
+  const endpoints = []
+  let inPaths = false
+  let pathIndent = -1
+  let methodIndent = -1
+  let currentPath = null
+  for (const line of yaml.split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue
+    const indent = line.length - line.trimStart().length
+    if (indent === 0) { inPaths = /^paths\s*:/.test(line); pathIndent = -1; currentPath = null; continue }
+    if (!inPaths) continue
+    if (pathIndent === -1) pathIndent = indent
+    const key = line.trim().match(/^["']?([^"':]+(?::[^"':\s]+)*)["']?\s*:/)?.[1]
+    if (!key) continue
+    if (indent === pathIndent) { currentPath = key.startsWith("/") ? key : null; methodIndent = -1; continue }
+    if (!currentPath || indent < pathIndent) continue
+    if (methodIndent === -1) methodIndent = indent
+    // Only keys directly under the path — a schema property named `delete` is not an endpoint.
+    if (indent === methodIndent && /^(get|post|put|patch|delete|head|options)$/i.test(key)) endpoints.push(normalizeEndpoint(key, currentPath))
+  }
+  return endpoints
+}
+
+// `### POST /mazes/{id}/claim` headings, at any level from ## to ####.
+function endpointsInBehaviorDoc(md) {
+  return [...md.matchAll(/^#{2,4}\s+`?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/\S*?)`?\s*$/gim)]
+    .map((m) => normalizeEndpoint(m[1], m[2]))
+}
+
+// One problem list per service that has a contract; services without one
+// (a gateway, a service not built yet) have nothing to document.
+function findApiBehaviorGaps(serviceKeys) {
+  const gaps = []
+  for (const key of serviceKeys) {
+    const contractPath = API_CONTRACTS[camelKey(key)]
+    if (!contractPath || !existsSync(contractPath)) continue
+    const contract = [...new Set(endpointsInContract(readFileSync(contractPath, "utf-8")))]
+    if (contract.length === 0) continue
+    const docPath = apiBehaviorDocPath(key)
+    if (!existsSync(docPath)) {
+      gaps.push({ key, docPath, contractPath, missing: contract, stale: [] })
+      continue
+    }
+    const documented = new Set(endpointsInBehaviorDoc(readFileSync(docPath, "utf-8")))
+    const missing = contract.filter((e) => !documented.has(e))
+    const stale = [...documented].filter((e) => !contract.includes(e))
+    if (missing.length || stale.length) gaps.push({ key, docPath, contractPath, missing, stale })
+  }
+  return gaps
+}
+
+function apiBehaviorReport(gaps) {
+  if (gaps.length === 0) return `# API behavior docs — PASS\n\nEvery endpoint in the checked contracts has a section in its docs/api-behavior/ file.\n\nFINDINGS: 0\nSTATUS: DONE\n`
+  const count = gaps.reduce((n, g) => n + g.missing.length + g.stale.length, 0)
+  return [
+    `# API behavior docs — FAIL`,
+    ``,
+    ...gaps.flatMap((g) => [
+      `## backend/${g.key} — ${g.docPath}${existsSync(g.docPath) ? "" : " (file missing)"}`,
+      ...g.missing.map((e) => `- missing: \`${e}\` is in ${g.contractPath} but has no section`),
+      ...g.stale.map((e) => `- stale: \`${e}\` has a section but is no longer in ${g.contractPath} — remove it`),
+      ``,
+    ]),
+    `Fix: the Backend Agent of each service above writes or corrects its docs/api-behavior/ file per agents/backend/CLAUDE.md → "Document behavior" — one \`### METHOD /path\` section per contract endpoint, path written exactly as in the contract.`,
+    ``,
+    `FINDINGS: ${count}`,
+    `STATUS: BLOCKED`,
+  ].join("\n")
 }
 
 // Stops tracking secrets files an earlier commit already added. Their content
@@ -6887,18 +8046,38 @@ function getExpectedFrontendTitle() {
 // modifying the scaffolded app itself. Falls back to liveness-only (can't
 // verify, so don't block on it) if this project's own index.html has no
 // title yet (very early in a run) — never a false "not mine".
-async function isOurFrontendAt(url) {
+async function isOurFrontendAt(url, timeoutMs = 2000) {
+  return (await probeFrontendAt(url, timeoutMs)) === "ours"
+}
+
+// "ours" | "foreign" (something else answered) | "down" (no answer in time).
+async function probeFrontendAt(url, timeoutMs) {
   const expectedTitle = getExpectedFrontendTitle()
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(2000) })
-    if (!res.ok) return false
-    if (!expectedTitle) return true
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+    if (!res.ok) return "foreign"
+    if (!expectedTitle) return "ours"
     const body = await res.text()
     const m = body.match(/<title>([^<]*)<\/title>/i)
-    return (m ? m[1].trim() : null) === expectedTitle
+    return (m ? m[1].trim() : null) === expectedTitle ? "ours" : "foreign"
   } catch {
-    return false
+    return "down"
   }
+}
+
+// For checks whose "no" has consequences (reusing vs. restarting the
+// server, telling QA it's down). Confirmed live: while Gradle, 851 tests and
+// tsc ran at once, our server took over 2s to answer one probe; QA was told
+// "dev server down", reported BLOCKED, and three fix rounds changed nothing —
+// the same server answered in 0.16s a minute later. Only "down" is retried;
+// a foreign answer is already a definite no.
+async function isOurFrontendUp(url) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const state = await probeFrontendAt(url, 8000)
+    if (state !== "down") return state === "ours"
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 2000))
+  }
+  return false
 }
 
 async function checkFrontendHealth() {
@@ -6987,8 +8166,13 @@ function launchOrchestratorChatTurn(systemPromptPath, input, resumeSessionId) {
 // checkpoint instead of being silently lost or falsely marked done.
 async function runNoteAddressingTurn(pendingNotes, contextBlock, resumeSessionId, rawLineForRequeue) {
   emitEvent("agent-back", "orchestrator", "Reading a note you left earlier…")
+  // Confirmed live: without the design source, a note linking an updated
+  // Figma frame got "I have no Figma access" twice and nothing was changed.
+  const figmaNote = await pullFigmaLinksIntoCache(pendingNotes)
+  const designGuidance = designSourceGuidance()
   const noteInput = `
 ${contextBlock}
+${designGuidance ? `\nDesign source: ${designGuidance}${figmaNote ? `\n${figmaNote}` : ""}\nWhen the note is about a screen's design (or links the design), compare the design's render and JSON against the built page and make the page match it — layout, fields, copy and spacing, not just the one detail named. A design screenshot the human attaches is their latest design — it wins over the cache, which may be older. The human's latest design wins over docs/PRD.md: where they disagree (e.g. a field the design dropped), follow the design and update the PRD to match.\n` : ""}
 The human left this note earlier, independent of any specific task (it may be unrelated to whatever's currently in progress — do not treat it as feedback on that unless it explicitly is):
 """
 ${pendingNotes}
@@ -7578,9 +8762,23 @@ let humanInputSeq = 0 // lets the dashboard tell two identically-worded prompts 
 // note question and standby do. The dashboard offers those actions only then;
 // confirmed live: offered at a session-limit wait, "Address now" just retried
 // the agent (any answer there means "continue"), and the note stayed pending.
-function askUserInput(prompt, { expectsText = true, choices = null, acceptsNotes = false } = {}) {
+// `handle`: an object that gets an `answer(text)` method, so code (not only
+// the human) can answer this question — the session-limit auto-resume does.
+// Works whether the question is on screen or still queued behind another.
+function askUserInput(prompt, { expectsText = true, choices = null, acceptsNotes = false, handle = null } = {}) {
   return new Promise((resolve) => {
-    humanInputQueue.push({ prompt, expectsText, choices, acceptsNotes, resolve })
+    const item = { prompt, expectsText, choices, acceptsNotes, resolve }
+    if (handle) {
+      handle.answer = (text) => {
+        if (item.settle) return item.settle(text)
+        const i = humanInputQueue.indexOf(item)
+        if (i !== -1) {
+          humanInputQueue.splice(i, 1)
+          resolve(text)
+        }
+      }
+    }
+    humanInputQueue.push(item)
     if (humanInputQueue.length === 1) {
       startNextHumanInput()
     } else {
@@ -7614,6 +8812,7 @@ function startNextHumanInput() {
     // prompt opens its own readline on it.
     setImmediate(startNextHumanInput)
   }
+  item.settle = settle
   pendingHumanInput = { id: ++humanInputSeq, prompt: item.prompt, expectsText: item.expectsText, choices: item.choices, acceptsNotes: item.acceptsNotes, respond: settle }
   const queuedNote = humanInputQueue.length > 1 ? `[${humanInputQueue.length - 1} more question(s) waiting after this one] ` : ""
   rl.question(queuedNote + item.prompt, settle)
@@ -7648,7 +8847,12 @@ function quoteArgForCmd(value) {
   return `"${s.replace(/"/g, '""')}"`
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
+  // The services are detached and outlive this process: left on the
+  // verification database (an agent stopped mid-task, before verification's
+  // own switch-back), anything the human then does in the app would land in
+  // a database the next round drops.
+  await switchToDevelopmentDb().catch(() => {})
   if (e instanceof AgentBlockedError) {
     // Reached only when an agent needs a human decision outside the
     // verification loop, or the human chose "Stop the run" there — say so

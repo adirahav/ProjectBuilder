@@ -2,7 +2,8 @@
 <html>
 <head>
 <meta charset="UTF-8">
-<title>Dev Loop Setup</title>
+<title>Agent Hub Setup</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2316161d'/%3E%3Cpath d='M32 32L15 15M32 32L49 15M32 32L15 49M32 32L49 49' stroke='%23f0b429' stroke-width='4' stroke-linecap='round' opacity='.85'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23f0b429'/%3E%3Cg fill='%23e6e6ec'%3E%3Ccircle cx='15' cy='15' r='6'/%3E%3Ccircle cx='49' cy='15' r='6'/%3E%3Ccircle cx='15' cy='49' r='6'/%3E%3Ccircle cx='49' cy='49' r='6'/%3E%3C/g%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #0b0b10;
@@ -101,8 +102,23 @@
     cursor: pointer;
   }
   .external-api-row .external-api-remove:hover { border-color: #f87171; }
+  .spec-dropzone {
+    display: block; padding: 18px 12px; text-align: center; cursor: pointer;
+    font-size: 13px !important; color: var(--dim);
+    border: 1px dashed var(--border); border-radius: 8px; background: var(--panel);
+  }
+  .spec-dropzone:hover, .spec-dropzone.dragover { border-color: var(--accent); color: var(--text); }
+  .external-api-spec {
+    max-height: 280px; overflow: auto;
+    margin: 0 0 8px; padding: 10px;
+    font-size: 12px; line-height: 1.5;
+    border: 1px solid var(--border); border-radius: 8px;
+    background: var(--panel); color: var(--text);
+    white-space: pre;
+  }
   .config-note { font-size: 12px; color: var(--dim); margin: -8px 0 14px 4px; line-height: 1.5; }
   .config-note:empty { display: none; }
+  .config-followup input + .config-note { margin-top: 8px; }
   #config-error { font-size: 13px; color: #f87171; margin-bottom: 14px; }
   #config-error:empty { display: none; margin: 0; }
   #config-continue-btn, #models-continue-btn { border-color: var(--accent); background: rgba(240, 180, 41, 0.12); color: var(--accent); }
@@ -468,6 +484,7 @@
         <span id="chat-progress-percent"></span>
       </div>
       <button type="button" id="chat-files-btn">📄 Files</button>
+      <button type="button" id="chat-datamodel-btn" hidden>🗂️ Data Model</button>
       <button type="button" id="chat-sound-toggle">🔊 Voice cues on</button>
       <button type="button" id="chat-back-btn">← Back</button>
     </div>
@@ -537,7 +554,9 @@ function validateStep(step) {
       const url = document.getElementById("cfg-figmaUrl")?.value.trim()
       if (!url) return "Figma URL can't be blank."
       if (!figmaFileKeyFromUrl(url)) return "That doesn't look like a Figma file URL (https://www.figma.com/design/...)."
-      if (!document.getElementById("cfg-figmaToken")?.value.trim()) return "Figma access token can't be blank."
+      if (!document.getElementById("cfg-figmaToken")?.value.trim() && !savedSecrets.figmaToken) return "Figma access token can't be blank."
+      if (figmaCheck?.state === "checking") return "Checking the Figma token…"
+      if (figmaCheck?.problem === "bad-token" || figmaCheck?.problem === "no-file") return FIGMA_CHECK_TEXT[figmaCheck.problem]
     }
   }
   if (step === 7) {
@@ -546,7 +565,7 @@ function validateStep(step) {
     if (tracker === "Jira" && !document.getElementById("cfg-jiraProjectKey")?.value.trim()) return "Jira project key can't be blank."
     if (tracker === "GitHub Issues" && !document.getElementById("cfg-githubRepo")?.value.trim()) return "GitHub repo can't be blank."
   }
-  if (step === 9 && form.mongoChoice.value === "have" && !document.getElementById("cfg-mongoUri")?.value.trim()) return "MongoDB connection string can't be blank."
+  if (step === 9 && form.mongoChoice.value === "have" && !document.getElementById("cfg-mongoUri")?.value.trim() && !savedSecrets.mongoUri) return "MongoDB connection string can't be blank."
   return null
 }
 
@@ -572,6 +591,50 @@ function figmaFileKeyFromUrl(url) {
   return m ? m[1] : null
 }
 
+// The Figma token is checked against the file as it's typed (one call that
+// doesn't count against the plan's API quota), so a wrong token or link shows
+// up here instead of on the first run. A missing "File metadata" scope is a
+// warning, not a blocker; an unreachable Figma is checked again on the first run.
+const FIGMA_CHECK_TEXT = {
+  ok: "✓ The token works — it can open the file.",
+  "bad-token": "✗ Figma rejected this token (invalid or expired) — check you copied all of it, or generate a new one.",
+  "no-file": "✗ The token works, but it can't open this file — check the link, or use a token from an account with access to it.",
+  "no-metadata-scope": "⚠ The token works, but has no read access to \"File metadata\" — design changes won't be picked up automatically (you'd press 🎨 Refresh Design on the dashboard after each change). You can continue, or generate a token with that scope.",
+  "rate-limited": "Couldn't check the token right now (Figma's rate limit) — it's checked again on the first run.",
+  unreachable: "Couldn't reach Figma to check the token — it's checked again on the first run.",
+}
+let figmaCheck = null // { url, token, state: "checking" | "done", problem }
+let figmaCheckTimer = null
+function scheduleFigmaCheck() {
+  clearTimeout(figmaCheckTimer)
+  const url = document.getElementById("cfg-figmaUrl")?.value.trim() || ""
+  const token = document.getElementById("cfg-figmaToken")?.value.trim() || ""
+  const status = document.getElementById("cfg-figmaTokenStatus")
+  const fileKey = figmaFileKeyFromUrl(url)
+  if (!fileKey || !token) {
+    figmaCheck = null
+    if (status) status.textContent = ""
+    refreshContinueState()
+    return
+  }
+  if (figmaCheck && figmaCheck.url === url && figmaCheck.token === token) return
+  const mine = { url, token, state: "checking" }
+  figmaCheck = mine
+  status.textContent = "Checking the token…"
+  refreshContinueState()
+  figmaCheckTimer = setTimeout(async () => {
+    let problem = "unreachable"
+    try {
+      const res = await fetch("/api/wizard/figma-check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fileKey, token }) })
+      problem = (await res.json()).problem ?? null
+    } catch {}
+    if (figmaCheck !== mine) return // edited meanwhile — a newer check owns the status
+    figmaCheck = { ...mine, state: "done", problem }
+    status.textContent = FIGMA_CHECK_TEXT[problem ?? "ok"]
+    refreshContinueState()
+  }, 600)
+}
+
 function renderDesignFollowup() {
   const source = form.designSource.value
   const box = document.getElementById("design-source-followup")
@@ -584,8 +647,18 @@ function renderDesignFollowup() {
   } else if (source === "Figma") {
     box.innerHTML = `<div class="config-note">Paste the link to your Figma design file (Share → Copy link).</div>
       <label>Figma URL</label><input type="text" id="cfg-figmaUrl" class="text-input" placeholder="https://www.figma.com/design/...">
-      <div class="config-note">The agents read the design through Figma's API. Create a personal access token in Figma → Settings → Security → Personal access tokens (read access to "File content"). It's saved only in a gitignored file in your project.</div>
-      <label>Figma access token</label><input type="password" id="cfg-figmaToken" class="text-input" placeholder="figd_..." autocomplete="off">`
+      <div class="config-note">The design is read through Figma's API and kept as a local copy the agents build from. Create a personal access token in Figma → Settings → Security → Personal access tokens → Generate new token:
+        <ul style="margin:4px 0 0 18px;padding:0">
+          <li><b>Expiration:</b> the longest option — when the token expires, the run stops until you paste a new one.</li>
+          <li><b>File content → Read-only</b> — the screens themselves (required).</li>
+          <li><b>File metadata → Read-only</b> — lets the run notice design changes with a call that doesn't count against your plan's API quota.</li>
+          <li>Everything else can stay "No access".</li>
+        </ul>
+        It's saved only in a gitignored file in your project.</div>
+      <label>Figma access token</label><input type="password" id="cfg-figmaToken" class="text-input" placeholder="${savedSecrets.figmaToken ? "✓ Saved — leave blank to keep it, or paste a new one" : "figd_..."}" autocomplete="off">
+      <div id="cfg-figmaTokenStatus" class="config-note"></div>`
+    figmaCheck = null
+    for (const id of ["cfg-figmaUrl", "cfg-figmaToken"]) document.getElementById(id).addEventListener("input", scheduleFigmaCheck)
   } else if (source === "Designer agent") {
     box.innerHTML = `<label class="radio-option" style="padding-left:0"><input type="checkbox" id="cfg-autoApproveDesign"> Don't stop for my approval after mockups are generated</label>`
   } else {
@@ -635,7 +708,9 @@ function renderIssueFollowup() {
 
 function renderMongoFollowup() {
   const box = document.getElementById("mongo-followup")
-  box.innerHTML = form.mongoChoice.value === "have" ? `<label>Connection string</label><input type="text" id="cfg-mongoUri" class="text-input">` : ""
+  box.innerHTML = form.mongoChoice.value === "have"
+    ? `<label>Connection string</label><input type="text" id="cfg-mongoUri" class="text-input"${savedSecrets.mongoUri ? ` placeholder="✓ Saved — leave blank to keep it, or paste a new one"` : ""}>`
+    : ""
 }
 
 function renderExternalApisFollowup() {
@@ -643,22 +718,57 @@ function renderExternalApisFollowup() {
   const listBox = document.getElementById("external-apis-list")
   const followupBox = document.getElementById("external-apis-followup")
   listBox.innerHTML = externalApis
-    .map((a, i) => `<div class="external-api-row"><span class="external-api-name">${escapeHtml(a.name)}</span><button type="button" class="external-api-remove" data-remove="${i}">✕</button></div>`)
+    .map((a, i) => `<div class="external-api-row"><span class="external-api-name">${escapeHtml(a.name)}${a.specFileName ? ` <span style="color:var(--dim)">· ${escapeHtml(a.specFileName)}</span>` : ""}</span>${a.spec ? `<button type="button" class="config-secondary-btn" style="margin-top:0" data-view="${i}">View</button>` : ""}<button type="button" class="external-api-remove" data-remove="${i}">✕</button></div>${a.spec ? `<pre class="external-api-spec" id="external-api-spec-${i}" hidden>${escapeHtml(a.spec)}</pre>` : ""}`)
     .join("")
-  listBox.querySelectorAll("[data-remove]").forEach((btn) => btn.addEventListener("click", () => { externalApis.splice(Number(btn.dataset.remove), 1); renderExternalApisFollowup() }))
+  listBox.querySelectorAll("[data-remove]").forEach((btn) => btn.addEventListener("click", () => {
+    externalApis.splice(Number(btn.dataset.remove), 1)
+    renderExternalApisFollowup()
+    saveDraft(currentConfigStep)
+  }))
+  listBox.querySelectorAll("[data-view]").forEach((btn) => btn.addEventListener("click", () => {
+    const pre = document.getElementById(`external-api-spec-${btn.dataset.view}`)
+    pre.hidden = !pre.hidden
+    btn.textContent = pre.hidden ? "View" : "Hide"
+  }))
   followupBox.innerHTML = wants
     ? `<label>API name</label><input type="text" id="cfg-apiName" class="text-input" placeholder="e.g. Stripe">
-       <label style="margin-top:8px">Path to its OpenAPI/YAML spec (optional)</label><input type="text" id="cfg-apiSpecPath" class="text-input">
-       <button type="button" class="config-secondary-btn" id="cfg-add-api-btn">+ Add API</button>`
+       <label style="margin-top:8px">Its OpenAPI/YAML spec file (optional)</label>
+       <label class="spec-dropzone" id="cfg-apiSpecDrop"><input type="file" id="cfg-apiSpecFile" accept=".yaml,.yml,.json" hidden><span>Drag the file here, or click to choose it — it's added right away</span></label>
+       <div id="cfg-apiSpecStatus" class="config-note"></div>
+       <button type="button" class="config-secondary-btn" id="cfg-add-api-btn">+ Add API without a spec</button>`
     : ""
-  document.getElementById("cfg-add-api-btn")?.addEventListener("click", () => {
-    const name = document.getElementById("cfg-apiName").value.trim()
+  if (!wants) return
+  // The spec's text is read in the browser and kept on the entry itself —
+  // dev-server.js writes it to docs/api-contract/external/<slug>.yaml on submit.
+  // Added (and the draft saved) the moment a file is dropped/chosen, so a
+  // dropped file never sits unsaved waiting for a button press.
+  const addApi = async (file) => {
+    const name = document.getElementById("cfg-apiName").value.trim() || file?.name.replace(/\.(ya?ml|json)$/i, "")
     if (!name) return
-    const specPath = document.getElementById("cfg-apiSpecPath").value.trim()
+    let spec = ""
+    if (file) {
+      try {
+        spec = await file.text()
+      } catch {
+        document.getElementById("cfg-apiSpecStatus").textContent = `✕ Couldn't read ${file.name} — choose it again.`
+        return
+      }
+    }
     const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `api-${externalApis.length + 1}`
-    externalApis.push({ name, slug, specPath })
+    externalApis.push(file ? { name, slug, spec, specFileName: file.name } : { name, slug })
     renderExternalApisFollowup()
+    saveDraft(currentConfigStep)
+  }
+  const drop = document.getElementById("cfg-apiSpecDrop")
+  document.getElementById("cfg-apiSpecFile").addEventListener("change", (e) => e.target.files[0] && addApi(e.target.files[0]))
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("dragover") })
+  drop.addEventListener("dragleave", () => drop.classList.remove("dragover"))
+  drop.addEventListener("drop", (e) => {
+    e.preventDefault()
+    drop.classList.remove("dragover")
+    if (e.dataTransfer.files[0]) addApi(e.dataTransfer.files[0])
   })
+  document.getElementById("cfg-add-api-btn").addEventListener("click", () => addApi(null))
 }
 
 async function initWizard() {
@@ -754,11 +864,21 @@ function applyDraftFields(fields) {
   }
 }
 
+// Secrets ride along separately — the server saves them to their gitignored
+// files and keeps them out of the draft; on restore it only reports which
+// ones are saved (savedSecrets), so a blank field there means "keep it".
+let savedSecrets = { mongoUri: false, figmaToken: false }
+
 function saveDraft(step) {
+  const secrets = {
+    mongoUri: form.mongoChoice.value === "have" ? document.getElementById("cfg-mongoUri")?.value.trim() : "",
+    figmaToken: form.designSource.value === "Figma" ? document.getElementById("cfg-figmaToken")?.value.trim() : "",
+  }
+  for (const [key, value] of Object.entries(secrets)) if (value) savedSecrets[key] = true
   fetch("/api/wizard/draft", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ step, fields: collectDraftFields(), externalApis }),
+    body: JSON.stringify({ step, fields: collectDraftFields(), externalApis, secrets }),
   })
 }
 
@@ -799,6 +919,7 @@ async function prepareConfigStep() {
   const draft = await fetch("/api/wizard/draft").then((r) => r.json()).catch(() => null)
   if (draft?.fields) applyDraftFields(draft.fields)
   externalApis = draft?.externalApis || []
+  if (draft?.savedSecrets) savedSecrets = draft.savedSecrets
   renderDesignFollowup()
   renderIssueFollowup()
   renderMongoFollowup()
@@ -1201,6 +1322,13 @@ filesSaveBtn.addEventListener("click", async () => {
 })
 
 document.getElementById("chat-files-btn").addEventListener("click", openFilesOverlay)
+// Straight to the drawn diagram — the schema is what the human has to approve,
+// and finding it in the file list then clicking Preview was easy to miss.
+document.getElementById("chat-datamodel-btn").addEventListener("click", async () => {
+  openFilesOverlay()
+  await openFile("docs/data-model.md")
+  if (currentFilePath === "docs/data-model.md") showFilesPreview()
+})
 document.getElementById("files-close-btn").addEventListener("click", () => filesOverlay.classList.remove("active"))
 filesOverlay.addEventListener("click", (e) => {
   if (e.target === filesOverlay) filesOverlay.classList.remove("active")
@@ -1316,6 +1444,7 @@ function renderChatProgress(progress) {
 
 function renderChat(data) {
   renderChatProgress(data.progress)
+  document.getElementById("chat-datamodel-btn").hidden = !data.dataModelExists
   let html = ""
   for (const m of data.history) html += `<div class="chat-msg ${m.role}${isErrorMessage(m) ? " error" : ""}">${escapeHtml(m.text)}</div>`
   if (data.busy) html += thinkingBubble(data.liveText, data.liveActivity, data.progress)

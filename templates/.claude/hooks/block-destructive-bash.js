@@ -11,7 +11,8 @@ const DENY_PATTERNS = [
   /\bDROP\s+(TABLE|DATABASE)\b/i,
   /\bdelete\s+from\s+\w+\s*;?\s*$/i, // DELETE with no WHERE clause
   /\bsupabase\s+db\s+reset\b/i,
-  /\.env\b/i
+  // Any env file, except a .example placeholder template (no real secrets).
+  /\.env\b(?![\w.-]*\.example\b)/i
 ]
 
 let input = ''

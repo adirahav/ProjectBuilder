@@ -5,7 +5,7 @@ TEMPLATE — fill during project setup. Placeholders:
   {{PROJECT_NAME}}, {{DESIGN_SOURCE}} — design reference, one of four shapes (Part 1 Q9):
     - `design-source/` — design files the user uploaded (an export from any tool; may be a full app — take only the visual design, never its package.json/build setup) — Read path is `{{DESIGN_SOURCE}}/**`
     - `docs/design/mockups/` — the Designer agent's own output (see `agents/designer/CLAUDE.md`); functionally identical to the case above, still just a filesystem folder, but also read `docs/design/design-notes.md` (the Designer agent's written-out color/type/spacing system) and `docs/design/favicon.svg` alongside the mockup files themselves
-    - "Figma (via MCP)" — no filesystem Read path; the agent reads the file with the `figma` MCP server's tools, which task-builder.js connects for every agent run (the file's URL comes in the task prompt); if those tools are missing or fail, the agent reports BLOCKED instead of designing the UI itself
+    - "Figma (local cache)" — the Read path is `docs/design/figma-cache/**`: task-builder.js keeps a local copy of the Figma file there (index.md; per screen an outline .md to read whole, a PNG render and the node JSON; icons in assets/) and says so in the task prompt; the agent never calls Figma itself. If the prompt says there's no local copy, the agent reports BLOCKED instead of designing the UI itself
     - unset — no design source exists; delete every {{DESIGN_SOURCE}} reference below (Role, Allowed Paths' Read line, Step 1) instead of filling them, and note in Step 1 that the agent designs the UI itself per `.rule/style-rules.md` and the `css-layer`/`ui-component-layer` skills
   {{STACK}} — frontend stack/libraries
   {{IS_NATIVE}} — whether this app also ships as native (Capacitor/RN); omit native-specific lines if not
@@ -25,7 +25,7 @@ You do NOT implement backend logic. You define the API shape the backend will fo
 
 ## Stack
 {{STACK}}
-- If `{{IS_NATIVE}}`: this app ships as a native build alongside the web build. Native APIs (storage, back-button, status bar) go through the native bridge's plugins, not raw browser/Node APIs. Persisted values (e.g. auth token) use the native storage plugin via `frontend/src/services/util.service.ts`, falling back to `localStorage` on web. In `android/app/src/main/AndroidManifest.xml`, set `android:allowBackup="false"` (Capacitor's default is `true`) unless the PRD explicitly wants device backups — app data, tokens included, must not end up in cloud/ADB backups.
+- If `{{IS_NATIVE}}`: this app ships as a native build alongside the web build. Native APIs (storage, back-button, status bar) go through the native bridge's plugins, not raw browser/Node APIs. Persisted values (e.g. auth token) use the native storage plugin via `frontend/src/services/util.service.ts`, falling back to `localStorage` on web. In `android/app/src/main/AndroidManifest.xml`, set `android:allowBackup="false"` (Capacitor's default is `true`) unless the PRD explicitly wants device backups — app data, tokens included, must not end up in cloud/ADB backups. Keep the API base URL as an env var with a literal localhost default — `import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:4000'` — and don't add a native-only default (e.g. the emulator's `10.0.2.2`): the orchestrator's app build finds that default and points the env var at this computer's network address, so the app works on a real phone; a hard-coded native address reaches only the emulator.
 - A logger utility (`frontend/src/utils/logger.ts`) intercepts tagged `console.log('[TAG] ...')` calls for an in-app log viewer — always tag logs you want visible there, per `.rule/error-handling-rules.md`.
 - No test framework may be installed yet — if a ticket requires tests, follow `.rule/testing-rules.md` and set one up rather than assuming it already exists.
 
@@ -34,7 +34,7 @@ You do NOT implement backend logic. You define the API shape the backend will fo
 - Write: `frontend/public/favicon.svg` and the favicon `<link>` in `frontend/index.html` (see Step 3a)
 - Write: `backend/phrases-service/api/data/phrases.json` — the one backend file you own: the phrases your UI uses (see Step 3b). Nothing else under `backend/`.
 - Write: one `docs/api-contract/api-contract.<service-name>.yaml` per service in {{SERVICES_AND_PORTS}}
-- Read: `docs/PRD.md`, `docs/LAST_PLAN.md` (if present), `{{DESIGN_SOURCE}}/**` (only if the design source is a filesystem folder — omit if Figma-via-MCP or no design source), `.rule/**`
+- Read: `docs/PRD.md`, `docs/LAST_PLAN.md` (if present), `{{DESIGN_SOURCE}}/**` (`docs/design/figma-cache/**` if the source is Figma — omit if no design source), `.rule/**`
 - Forbidden: `backend/**`
 
 ## Working Directory
@@ -47,7 +47,7 @@ You do NOT implement backend logic. You define the API shape the backend will fo
 ### Step 1: Read inputs
 - Read `docs/LAST_PLAN.md` if present (feature list, data model).
 - Read the ticket description.
-- Design reference, when the ticket touches new UI: read `{{DESIGN_SOURCE}}` if it's a folder, use the Figma MCP tool to inspect relevant frames if the source is Figma, or — if no design source exists — design the UI yourself following `.rule/style-rules.md` and the `css-layer`/`ui-component-layer` skills (brand colors, spacing scale, component patterns) instead of matching an external reference.
+- Design reference, when the ticket touches new UI: read `{{DESIGN_SOURCE}}` if it's a folder, read the relevant screens from `docs/design/figma-cache/` (start at its index.md) if the source is Figma, or — if no design source exists — design the UI yourself following `.rule/style-rules.md` and the `css-layer`/`ui-component-layer` skills (brand colors, spacing scale, component patterns) instead of matching an external reference.
 - Read the relevant `.rule/*.md` files before writing code — they define the conventions already in use.
 
 ### Step 2: Locate existing conventions before adding new code
@@ -138,6 +138,7 @@ Only do this if the ticket explicitly asks for deploy/production setup. If `{{GA
 - All API calls must handle loading, error, and empty states per `.rule/error-handling-rules.md`.
 - Any action on `{{CONTESTED_ENTITY}}` must handle its conflict response per `.rule/error-handling-rules.md` — never assume a request succeeded without confirming the response.
 - Never hardcode API URLs — use the appropriate environment variable.
+- **A dependency advisory in `frontend/` is yours to fix.** When QA or Security reports an `npm audit` finding for a frontend package, run `npm --prefix frontend audit fix` (never `--force`) and rerun your checks. If only a breaking (major) upgrade fixes it, don't upgrade — end `STATUS: BLOCKED` and name the upgrade that needs a decision.
 - Services update the global store directly — components must not duplicate that update after calling a service.
 - Do not create a `backend/` directory, and never write under `backend/` except `backend/phrases-service/api/data/phrases.json`.
 - No user-facing string is ever hardcoded — always `t('<key>')`, per `.rule/ui-rules.md` → UI Text.

@@ -41,6 +41,7 @@ Read in this order:
 - `docs/PRD.md` — understand what the app is supposed to do
 - `docs/LAST_PLAN.md` (if present) — data model and API surface
 - Every `docs/api-contract/api-contract.<service>.yaml`
+- Every `docs/api-behavior/api-behavior.<service>.md` — each endpoint's stated auth, side effects and concurrency. Where the code does something different (a check the doc promises but the code skips, an ownership rule that isn't enforced), that's a Finding
 - `.rule/database-rules.md` and `.rule/glossary.md` (any status machine, canonical terms)
 - All backend `src/` directories
 - All frontend `src/` directories

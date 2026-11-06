@@ -34,6 +34,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from "fs"
 import { dirname, join } from "path"
 import { fileURLToPath } from "url"
 import { DESIGN_SOURCE_DIR, importDesignSource } from "./design-import.js"
+import { FIGMA_TOKEN_STEPS, checkFigmaToken } from "./figma-cache.js"
 
 // Same project-root resolution as dev-server.js: AGENT_HUB_PROJECT_ROOT when
 // run from the installed package, otherwise this repo's own root.
@@ -222,20 +223,51 @@ async function main() {
       }
     }
   } else if (config.designSource === "Figma") {
+    const askFigmaUrl = async () => {
+      for (;;) {
+        const url = await askRequired("  Figma URL (Share → Copy link): ")
+        const key = figmaFileKeyFromUrl(url)
+        if (key) {
+          config.figmaUrl = url
+          config.figmaFileKey = key
+          return
+        }
+        console.log("  That doesn't look like a Figma file URL (https://www.figma.com/design/...) — try again.")
+      }
+    }
+    await askFigmaUrl()
+    console.log("  The design is read through Figma's API and kept as a local copy the agents build from.")
+    for (const line of FIGMA_TOKEN_STEPS) console.log(`  ${line}`)
+    let token
+    // Checked right here, not on the first run hours later.
     for (;;) {
-      const url = await askRequired("  Figma URL (Share → Copy link): ")
-      const key = figmaFileKeyFromUrl(url)
-      if (key) {
-        config.figmaUrl = url
-        config.figmaFileKey = key
+      token = await askRequired("  Figma access token (figd_...): ")
+      const problem = await checkFigmaToken(token, config.figmaFileKey)
+      if (!problem) {
+        console.log("  Token works — it can open the file.")
         break
       }
-      console.log("  That doesn't look like a Figma file URL (https://www.figma.com/design/...) — try again.")
+      if (problem === "bad-token") {
+        console.log("  Figma rejected that token (invalid or expired) — check you copied all of it, or generate a new one.")
+        continue
+      }
+      if (problem === "no-file") {
+        console.log("  The token works, but it can't open that file — the link may be wrong, or the token belongs to an account without access to it.")
+        if (await askYesNo("  Enter the Figma URL again?", true)) await askFigmaUrl()
+        continue
+      }
+      if (problem === "no-metadata-scope") {
+        console.log("  The token works, but it doesn't have read access to \"File metadata\" — without it, design changes aren't picked up automatically (you'd press 🎨 Refresh Design on the dashboard after each change).")
+        if (await askYesNo("  Use this token anyway?", false)) break
+        continue
+      }
+      console.log(problem === "rate-limited"
+        ? "  Couldn't check the token right now (Figma's rate limit) — saving it; the first run checks it again."
+        : "  Couldn't reach Figma to check the token — saving it; the first run checks it again.")
+      break
     }
-    console.log("  The agents read the design through Figma's API — create a personal access token in Figma → Settings → Security (read access to \"File content\").")
-    const token = await askRequired("  Figma access token (figd_...): ")
     // Its own gitignored env file (".env.*"), never .setup-config.json —
-    // task-builder.js hands it to the Figma MCP server. Same path as its FIGMA_ENV_PATH.
+    // task-builder.js uses it to keep the local design cache. Same path as its FIGMA_ENV_PATH.
     writeFileSync(["", "env", "figma"].join("."), `FIGMA_API_KEY=${token}\n`, "utf-8")
   } else if (config.designSource === "Designer agent") {
     config.autoApproveDesign = !(await askYesNo(

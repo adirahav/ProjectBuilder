@@ -286,7 +286,7 @@ async function main() {
     log("orchestrator", `Assigning task to ${agentKey} agent: ${taskLabel}`)
 
     const args = [
-      "--model", "claude-sonnet-4-6",
+      "--model", "claude-sonnet-5-5",
       "--permission-mode", "default",
       "--add-dir", process.cwd(),
       "--system-prompt", systemPrompt,

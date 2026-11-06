@@ -23,6 +23,11 @@ Delete this comment block once confirmed.
 - Database schema, external identity (uuid vs `_id`), and RBAC rules: `.rule/database-rules.md`.
 - Keep these docs updated when API routes, auth/org boundaries, or schema/migrations change.
 
+## API Docs
+- `docs/api-contract/api-contract.<service>.yaml` — the contract: what goes in and out (OpenAPI).
+- `docs/api-behavior/api-behavior.<service>.md` — what happens in between: auth, side effects, business rules, failure and concurrency, one `### METHOD /path` section per contract endpoint. Behavior, never a retelling of the code.
+- Both change in the same change as the endpoint they describe.
+
 ## Planning
 - Follow as defined in `.rule/planning-rules.md`.
 

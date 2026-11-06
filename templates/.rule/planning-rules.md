@@ -46,6 +46,12 @@ Delete this comment block once filled.
 		- Include a gateway/deploy service only when the task's own Steps section assigns it work — omitting it from this line while still describing it as a deliverable in Steps is the same self-contradiction: the orchestrator only launches agents listed here, regardless of what Steps says.
 		- Include `security` for anything touching auth, admin mutations, PII, or an integration point — not only for tasks that add brand-new endpoints.
 
+## Who Does Each Step
+- Every step belongs to one agent listed in `Scope-Agents`, and touches only paths that agent may write (see its `agents/*/CLAUDE.md` → Allowed Paths).
+- Never assign a step to the orchestrator. It only plans: nothing runs an "orchestrator" step, so its deliverables are never made and QA blocks on them.
+- An API contract (`docs/api-contract/api-contract.<service>.yaml`) goes to that service's backend agent, or to the frontend agent when it is in scope.
+- A change to a file no agent may write (`.doc/`, `.rule/`, `AGENTS.md`) is not a step. List it under `Open Questions` as a doc change for the human, and never make it a `Validation` item.
+
 ## Required Plan Sections
 - Every plan must include:
 	- `Goal`

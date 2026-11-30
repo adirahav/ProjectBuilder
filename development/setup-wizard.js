@@ -137,10 +137,6 @@ function figmaFileKeyFromUrl(url) {
   return m ? m[1] : null
 }
 
-function slugify(name) {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "project"
-}
-
 // Total count of main (top-level) questions below — every call to next()
 // advances one step of this total. Conditional follow-ups (the design-source
 // sub-questions, MongoDB's own value prompt, ...) stay unnumbered/indented
@@ -295,12 +291,21 @@ async function main() {
   }
 
   const dbChoice = await askChoice(
-    next("MongoDB connection string:"),
-    ["I have a connection string", "I don't have one (use local db)"]
+    next("Database:"),
+    ["I have a MongoDB connection string", "Save everything locally on this computer"]
   )
-  config.mongoUri = dbChoice === "I have a connection string"
-    ? await askRequired("  MongoDB connection string: ")
-    : `mongodb://localhost:27017/${slugify(config.projectName)}`
+  // "local": no connection string — the orchestrator runs the project's own
+  // MongoDB from .local-db/ (development/local-db.js).
+  config.database = dbChoice === "I have a MongoDB connection string" ? "external" : "local"
+  if (config.database === "external") config.mongoUri = await askRequired("  MongoDB connection string: ")
+  // A follow-up of the database question, not its own numbered one. The
+  // cache code is written either way (cache-layer skill); this only sets
+  // CACHE_ENABLED in backend/.env.shared — changeable there later, with a
+  // restart of the services.
+  config.cacheEnabled = await askYesNo(
+    "  Cache lists on the server (unchanged lists are served without a database query; dropped on every change)?",
+    false
+  )
 
   // `.git` is a filesystem fact, not a preference — checked the same way
   // task-builder.js's own GIT_ENABLED does (existsSync(".git")), not asked as a
@@ -437,7 +442,7 @@ async function main() {
   }
 
   // The connection string (password included) lives ONLY in .setup-secrets.json.
-  config.databaseConfigured = Boolean(config.mongoUri)
+  config.databaseConfigured = Boolean(config.mongoUri) || config.database === "local"
   delete config.mongoUri
   writeFileSync(".setup-config.json", JSON.stringify(config, null, 2) + "\n", "utf-8")
   console.log(

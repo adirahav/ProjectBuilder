@@ -13,8 +13,9 @@
  * Run this any time you want the next `npm run dev` to start completely
  * fresh, as if the repo were just cloned.
  */
+import { execSync } from "child_process"
 import { existsSync, readdirSync, rmSync } from "fs"
-import { dirname, join } from "path"
+import { dirname, join, resolve } from "path"
 import { fileURLToPath } from "url"
 
 // Same project-root resolution as dev-server.js: AGENT_HUB_PROJECT_ROOT when
@@ -47,6 +48,7 @@ const GENERATED_PATHS = [
   "docs/agent-status.json",
   "docs/frontend-dev-server.port",
   ".task-builder.lock",
+  ".local-db", // the "save everything locally" database (development/local-db.js)
   // Build/install artifacts left behind in the generated app folders.
   "frontend/dist",
   "frontend/node_modules",
@@ -60,9 +62,27 @@ const GENERATED_PATHS = [
   "backend/.env.shared",
 ]
 
+// The local database's mongod holds its files open (Windows won't delete
+// them) — stop it, and its local-db.js launcher, first.
+function stopLocalDb() {
+  const dbPath = resolve(".local-db")
+  if (!existsSync(dbPath)) return
+  try {
+    if (process.platform === "win32") {
+      const needle = dbPath.replace(/\\/g, "/").toLowerCase().replace(/'/g, "''")
+      const script = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Replace('\\','/').ToLower().Contains('${needle}') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+      execSync(`powershell -NoProfile -EncodedCommand ${Buffer.from(script, "utf16le").toString("base64")}`, { stdio: "ignore" })
+    } else {
+      execSync(`pkill -f ${JSON.stringify(dbPath)}`, { stdio: "ignore" })
+    }
+  } catch {}
+}
+stopLocalDb()
+
 for (const relPath of GENERATED_PATHS) {
   if (existsSync(relPath)) {
-    rmSync(relPath, { recursive: true, force: true })
+    // Retries: a just-stopped mongod's files stay locked for a moment (EBUSY).
+    rmSync(relPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
     console.log(`Deleted ${relPath}`)
   }
 }

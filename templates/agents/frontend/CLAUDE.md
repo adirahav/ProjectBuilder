@@ -66,10 +66,10 @@ This app already has an established structure — extend it, don't reinvent it:
 5. Wire routing in `frontend/src/App.tsx` if a new page/route is introduced (kebab-case paths, see `.rule/naming-rules.md`).
 
 ### Step 3a: Favicon (once per project, first ticket that touches UI)
-Skip if `frontend/public/favicon.svg` already exists. Otherwise, whenever you (or the Designer agent) own the design:
+Skip only if `frontend/public/favicon.svg` really exists. Check the disk, don't assume. Otherwise, whenever you (or the Designer agent) own the design:
 - **Designer agent** (`{{DESIGN_SOURCE}}` is `docs/design/mockups/`): copy `docs/design/favicon.svg` to `frontend/public/favicon.svg` as-is — don't redesign it.
 - **No design source**: design it yourself as part of the visual system you're establishing — square `viewBox`, colors from `.rule/style-rules.md`/the Tailwind config only, a simple mark (shape, glyph, or 1-2 letter monogram as `<path>`s, not `<text>`) that stays recognizable at 16×16px, on a solid background shape so it reads on light and dark tab bars.
-- **Figma / a provided folder**: use the favicon or logo mark from the design source if it has one; don't invent one that the design owner never approved.
+- **Figma / a provided folder**: use the favicon or logo mark from the design source if it has one; don't invent one that the design owner never approved. If it has none, draw the logo mark the app already shows (the brand mark in the header) as a standalone SVG: same shape and colors, `<path>`s only. That's the mark the design owner already approved in the screens, and the orchestrator tells the human so they can swap it. "None in design source" never means shipping without a favicon. The orchestrator checks it on disk.
 
 Then point `frontend/index.html` at it (`<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`) and delete the scaffold's default icon (e.g. `frontend/public/vite.svg`) and any link to it.
 

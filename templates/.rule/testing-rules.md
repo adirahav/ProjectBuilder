@@ -46,6 +46,7 @@ Delete this comment block once filled.
   - Every valid transition succeeds; every invalid transition is rejected.
   - **Concurrency case:** two simultaneous requests for the same resource — exactly one should succeed; the other should get a clear conflict response. Test this with a true concurrent/atomic-update scenario, not just sequential calls.
 - Admin-only middleware on protected write/management routes.
+- Every endpoint served through `cached()` (`cache-layer` skill): the suite passes with `CACHE_ENABLED=false` and with `CACHE_ENABLED=true`; with the cache on — a repeat request is a hit, a write (on the entity and on each of its `deps`) makes the next list fresh, different filters get their own results, a caller from another org/user never gets someone else's cached list, and `If-None-Match` with the last ETag returns `304`.
 
 ## Test Structure Rules
 - Arrange tests with clear setup, action, and assertion phases.

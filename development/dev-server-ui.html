@@ -411,11 +411,17 @@
 
       <div class="config-question" data-step="9">
         <fieldset>
-          <legend>[9/11] MongoDB connection string</legend>
-          <label class="radio-option"><input type="radio" name="mongoChoice" value="have" checked> I have a connection string</label>
-          <label class="radio-option"><input type="radio" name="mongoChoice" value="none"> I don't have one (use local db)</label>
+          <legend>[9/11] Database</legend>
+          <label class="radio-option"><input type="radio" name="mongoChoice" value="have" checked> I have a MongoDB connection string</label>
+          <label class="radio-option"><input type="radio" name="mongoChoice" value="local"> Save everything locally on this computer</label>
         </fieldset>
         <div id="mongo-followup" class="config-followup"></div>
+        <fieldset>
+          <legend>Cache lists on the server?</legend>
+          <label class="radio-option"><input type="radio" name="cacheEnabled" value="no" checked> No</label>
+          <label class="radio-option"><input type="radio" name="cacheEnabled" value="yes"> Yes — unchanged lists are served without a database query, and dropped on every change</label>
+          <div class="config-note">The caching code is built either way. To change this later, set CACHE_ENABLED in <code>backend/.env.shared</code> and restart the services.</div>
+        </fieldset>
         <div class="config-question-nav"><button type="button" class="config-next-btn">Next →</button></div>
       </div>
 
@@ -710,7 +716,7 @@ function renderMongoFollowup() {
   const box = document.getElementById("mongo-followup")
   box.innerHTML = form.mongoChoice.value === "have"
     ? `<label>Connection string</label><input type="text" id="cfg-mongoUri" class="text-input"${savedSecrets.mongoUri ? ` placeholder="✓ Saved — leave blank to keep it, or paste a new one"` : ""}>`
-    : ""
+    : `<div class="config-note">The data is kept in the project's <code>.local-db/</code> folder, in the same structure a real database would use. To move to a real database later, put its connection string in <code>backend/.env.shared</code> (MONGODB_URI).</div>`
 }
 
 function renderExternalApisFollowup() {
@@ -962,10 +968,11 @@ function buildConfigFromForm() {
   if (issueTracker === "Jira") config.jiraProjectKey = document.getElementById("cfg-jiraProjectKey")?.value.trim()
   if (issueTracker === "GitHub Issues") config.githubRepo = document.getElementById("cfg-githubRepo")?.value.trim()
 
-  const mongoChoice = form.mongoChoice.value
-  config.mongoUri = mongoChoice === "have"
-    ? document.getElementById("cfg-mongoUri")?.value.trim()
-    : `mongodb://localhost:27017/${(config.projectName || "project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`
+  // "local": no connection string — the orchestrator runs the project's own
+  // MongoDB from .local-db/ (development/local-db.js).
+  config.database = form.mongoChoice.value === "have" ? "external" : "local"
+  if (config.database === "external") config.mongoUri = document.getElementById("cfg-mongoUri")?.value.trim()
+  config.cacheEnabled = form.cacheEnabled.value === "yes"
 
   if (llmAccount) {
     config.expectedLlmProvider = llmAccount

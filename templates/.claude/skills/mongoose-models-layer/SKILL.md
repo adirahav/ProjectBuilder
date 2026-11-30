@@ -6,6 +6,7 @@ references:
   - @.rule/naming-rules.md
   - @backend-service-layer/SKILL.md
   - @resource-concurrency-layer/SKILL.md
+  - @cache-layer/SKILL.md
 ---
 
 <!--
@@ -73,6 +74,9 @@ exampleSchema.pre('countDocuments', excludeDeleted)
 - A `DELETE` route calls `findByIdAndUpdate(id, { deletedAt: new Date() })` — never `findByIdAndDelete`/`deleteOne`.
 - If a service genuinely needs to see soft-deleted records (e.g. an admin "show archived" view), query with an explicit `{ deletedAt: { $ne: null } }` or `.setOptions({ skipSoftDeleteFilter: true })` rather than removing the hook.
 - Any model excluded from soft-delete (e.g. a child entity deleted/recreated with its parent) should say so explicitly here rather than silently lacking the hook.
+
+## Cache Invalidation — also in the Schema
+A model whose data any endpoint serves through `cached()` registers `schema.plugin(cacheInvalidation('<collection>'))` before `model(...)` (see the `cache-layer` skill), so every write — soft delete included — drops its cached lists with no caller having to remember. That only holds if every write goes through the model: never `Model.collection.*` or the raw driver.
 
 ## Sensitive Field Stripping (fill in if applicable)
 `{{SENSITIVE_FIELD_MODEL}}` must never be serialized into an API response. Enforce this in the schema's `toJSON`, not by remembering to `.select('-<field>')` on every query:

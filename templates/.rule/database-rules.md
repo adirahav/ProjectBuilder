@@ -103,6 +103,7 @@ Every project has this, unconditionally — never a single `role: String` enum f
 ## Operational Notes
 - Each service owns its own collections — never access another service's collections directly ({{MODEL_OWNERSHIP}}).
 - Do not store in-memory state between requests — especially any contested-entity status, which must always be read from the DB, never cached in a way that could serve a stale value during a status check.
+- The one exception is the list cache in the `cache-layer` skill (`api/lib/cache.ts`, behind `CACHE_ENABLED`): read-mostly query results, keyed by filter and caller scope, invalidated by every write through the model. Never cache the contested entity, anything read inside a write flow, or a response containing another service's data — and never hand-roll another cache next to it.
 - Define indexes in Mongoose schemas (`index: true` or `unique: true`).
 
 ## Open Questions / TBD

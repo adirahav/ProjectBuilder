@@ -112,6 +112,9 @@ const REQUIRED_GITIGNORE_PATTERNS = [
   "dist/ios/",
   "docs/task-state/",
   "docs/cost/.cost-log.json",
+  // The "save everything locally" database's data and log.
+  ".local-db/",
+  "docs/local-db.log",
 ]
 function ensureGitignoreCoversSetupFiles() {
   const existing = existsSync(".gitignore") ? readFileSync(".gitignore", "utf-8") : ""
@@ -163,10 +166,19 @@ function writeMongoUri(uri) {
   writeFileSync(SETUP_SECRETS_PATH, JSON.stringify(existing, null, 2) + "\n", "utf-8")
 }
 
+function forgetStagedMongoUri() {
+  if (!existsSync(SETUP_SECRETS_PATH)) return
+  const staged = JSON.parse(readFileSync(SETUP_SECRETS_PATH, "utf-8"))
+  delete staged.MONGODB_URI
+  if (Object.keys(staged).length) writeFileSync(SETUP_SECRETS_PATH, JSON.stringify(staged, null, 2) + "\n", "utf-8")
+  else rmSync(SETUP_SECRETS_PATH)
+}
+
 // The wizard's draft never holds a secret, so after a reinstall/refresh it
 // only learns WHETHER one is already saved (never the value) — the field
-// then shows "saved, leave blank to keep it". A localhost URI is the
-// "use local db" default, not one the human typed.
+// then shows "saved, leave blank to keep it". A localhost URI is the local
+// database's own (task-builder.js's ensureLocalDatabase()), not one the
+// human typed.
 function savedSecrets() {
   let staged = ""
   try {
@@ -194,7 +206,10 @@ function submitConfig(config) {
   // .setup-secrets.json — confirmed live: it also sat in plain text in
   // .setup-config.json, which nothing reads it from. A blank one means
   // "keep the saved one".
-  config = { ...config, databaseConfigured: Boolean(config.mongoUri) || alreadySaved.mongoUri }
+  config = { ...config, databaseConfigured: config.database === "local" || Boolean(config.mongoUri) || alreadySaved.mongoUri }
+  // A string typed earlier and then switched to "save locally" must not be
+  // adopted later — it'd silently win over the local database.
+  if (config.database === "local") forgetStagedMongoUri()
   delete config.mongoUri
   // The Figma token goes to its own gitignored env file (covered by ".env.*"),
   // never the config — task-builder.js hands it to the Figma MCP server.

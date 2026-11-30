@@ -41,6 +41,17 @@ const ALLOWED_WRITE_PREFIXES = {
   security:              ['docs/tests/security/', 'docs/agent-reports/'],
 }
 
+// Folders where a role may write test files only (*.test.ts / *.test.tsx /
+// *.spec.ts …), never the source next to them. QA owns unit tests under
+// frontend/ and backend/ (agents/qa/CLAUDE.md → "Allowed") but must not
+// touch feature code, so a plain prefix in ALLOWED_WRITE_PREFIXES would be
+// too wide. Confirmed live: QA was blocked from frontend/src/shell.test.ts,
+// which its own instructions and the plan assigned to it.
+const ALLOWED_TEST_FILE_PREFIXES = {
+  qa:                    ['frontend/', 'backend/'],
+}
+const TEST_FILE_PATTERN = /\.(test|spec)\.[cm]?[jt]sx?$/
+
 let input = ''
 process.stdin.on('data', chunk => { input += chunk })
 process.stdin.on('end', () => {
@@ -71,11 +82,14 @@ process.stdin.on('end', () => {
   const repoRoot = process.env.CLAUDE_PROJECT_DIR || process.cwd()
   const filePath = path.relative(repoRoot, rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
 
+  const testPrefixes = ALLOWED_TEST_FILE_PREFIXES[role] ?? []
   const isAllowed = allowedPrefixes.some(prefix => filePath.startsWith(prefix))
+    || (TEST_FILE_PATTERN.test(filePath) && testPrefixes.some(prefix => filePath.startsWith(prefix)))
   if (!isAllowed) {
+    const testNote = testPrefixes.length ? `; test files only under: ${testPrefixes.join(', ')}` : ''
     console.error(
       `[guardrail] "${role}" agent tried to write outside its allowed paths: "${filePath}". ` +
-      `Allowed: ${allowedPrefixes.join(', ')}`
+      `Allowed: ${allowedPrefixes.join(', ')}${testNote}`
     )
     process.exit(2)
   }

@@ -10,6 +10,7 @@ references:
   - @resource-concurrency-layer/SKILL.md
   - @mongoose-models-layer/SKILL.md
   - @jwt-middleware-layer/SKILL.md
+  - @cache-layer/SKILL.md
 ---
 
 <!--
@@ -45,6 +46,7 @@ backend/<service>/
       config.ts            # env var loading + typed config object — see the dotenv note below
       db.ts              # Mongoose connection
       jwt.ts              # sign/verify helpers (issuing service only)
+      cache.ts            # list cache — copied as-is from the cache-layer skill (any service that caches)
     models/
       <model>.model.ts    # Mongoose schema
     <domain>/
@@ -67,6 +69,9 @@ Controllers never touch Mongoose directly — they call the service. Routes neve
 
 ## Concurrency (fill in only if a contested resource exists)
 If `{{CONTESTED_ENTITY}}` is set, this is high-risk logic. **See the dedicated `resource-concurrency-layer` skill before writing or reviewing any code that changes its status** — it covers the atomic-update pattern, the full per-action rule table, any multi-document case, and the concurrency test pattern in depth. The short version: every status-changing action is one atomic `findOneAndUpdate` with the precondition in the filter, never a separate read-then-write; a multi-document action needs a transaction or explicit rollback; no endpoint ever accepts the status field directly from the client.
+
+## List Caching
+**See the dedicated `cache-layer` skill before writing any list/read endpoint.** Short version: read-mostly lists go through `cached({ entity, deps, scope, query }, load)` in the service and `sendCached()` in the controller; every cached model registers the `cacheInvalidation` plugin. Write it this way whether `CACHE_ENABLED` is on or off — the flag only decides whether the store is used. Never cache the contested entity, reads inside a write flow, or responses containing another service's data.
 
 ## JWT & Auth Middleware
 **See the dedicated `jwt-middleware-layer` skill for the full trust model, token shape, validation middleware{{JWT_COORDINATION_NOTE}}.** Short version: only the designated issuing service signs tokens; every service validates independently with the identical `JWT_SECRET`; always pin `algorithms: ['HS256']` explicitly on both sign and verify.
@@ -94,3 +99,4 @@ Per `.rule/testing-rules.md`, any service touching `{{CONTESTED_ENTITY}}` requir
 - [ ] `JWT_SECRET` is identical across every service's environment config.
 - [ ] Any special-case conflict status is used specifically and only for that case; not reused for other validation failures.
 - [ ] A genuine concurrent-request test exists for every contested-resource endpoint.
+- [ ] Read-mostly lists go through `cached()` with a caller `scope` and a complete `query`; their models register `cacheInvalidation`; tests pass with `CACHE_ENABLED` on and off (`cache-layer` skill).

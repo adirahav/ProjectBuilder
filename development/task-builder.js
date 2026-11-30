@@ -41,7 +41,7 @@ import { createSocket } from "dgram"
 import { createRequire } from "module"
 import { createInterface } from "readline"
 import { fileURLToPath, pathToFileURL } from "url"
-import { FIGMA_CACHE_DIR, figmaCacheUsable, figmaNodeCached, figmaNodeIdsFromUrl, readFigmaManifest, recordFigmaBuild, syncFigmaCache } from "./figma-cache.js"
+import { FIGMA_CACHE_DIR, figmaCacheHasSvgAssets, figmaCacheUsable, figmaNodeCached, figmaNodeIdsFromUrl, readFigmaManifest, recordFigmaBuild, syncFigmaCache } from "./figma-cache.js"
 
 // PACKAGE_DIR holds this package's own engine files (dashboard, launcher,
 // default model config); __projectRoot is the project being built — passed
@@ -663,7 +663,9 @@ function designSourceGuidance() {
       // Confirmed live: told every screen had a PNG when none did, the agent
       // built a login screen from a skimmed 400KB JSON — half its elements gone.
       const unrendered = m.screens.filter((s) => !s.png).length
-      const hasAssets = m.screens.some((s) => s.assets?.length)
+      // SVG icons specifically. Confirmed live: the assets were only photo
+      // fills, yet agents were told the icons and logos were ready-made files.
+      const hasAssets = figmaCacheHasSvgAssets(m)
       return [
         `Design source of truth is the Figma file ${url}, kept locally in ${FIGMA_CACHE_DIR}/ (version ${m.version}, fetched ${m.fetchedAt}).`,
         `Start with ${FIGMA_CACHE_DIR}/index.md. For each screen you build, read its outline (screens/<name>.md) whole — every element with its size, layout, colors, typography and text — and build every element it lists: nav items, badges, cards, images, footer, all of it, in its layout order, not a simplified version.`,
@@ -1739,25 +1741,40 @@ function stopBackendService(key) {
   backendServiceStartAttempted.delete(key)
 }
 
-function startSelfWatchedBackendService(key, dir, tsxCli, devEntry, spawnOpts, port, logPath) {
-  let current = spawn(process.execPath, tsxNodeArgs(dir, devEntry), spawnOpts)
+// `buildEnv` is called on every (re)start, not once. Confirmed live: each
+// watcher kept the env from the moment it was created, MONGODB_URI included.
+// A watcher created during verification restarted its service on the
+// -verify database long after verification ended. Leaked watchers made it
+// worse: every file edit started one process per watcher, they raced for the
+// port (EADDRINUSE in the log), and when the -verify one won, the human's own
+// user was "not found". Login returned 401 for a correct password.
+function startSelfWatchedBackendService(key, dir, tsxCli, devEntry, spawnOpts, port, logPath, buildEnv) {
+  const spawnNow = () => spawn(process.execPath, tsxNodeArgs(dir, devEntry), { ...spawnOpts, env: buildEnv() })
+  let current = spawnNow()
   current.unref()
   log(`Started ${key}'s dev server in the background (PID ${current.pid}, port ${port}) — output logged to ${logPath}.`)
 
   let restartTimer = null
   let watcher = null
-  backendServiceHandles.set(key, {
+  const handle = {
     stop() {
       clearTimeout(restartTimer)
       try { watcher?.close() } catch {}
       killProcessTree(current)
     },
-  })
+  }
+  backendServiceHandles.set(key, handle)
   const scheduleRestart = () => {
     clearTimeout(restartTimer)
     restartTimer = setTimeout(() => {
+      // Replaced by a newer start of this service: this watcher is stale.
+      // Close it instead of starting a second copy.
+      if (backendServiceHandles.get(key) !== handle) {
+        try { watcher?.close() } catch {}
+        return
+      }
       killProcessTree(current)
-      current = spawn(process.execPath, tsxNodeArgs(dir, devEntry), spawnOpts)
+      current = spawnNow()
       current.unref()
     }, 300) // debounced — an agent's own edit is rarely a single isolated file write
   }
@@ -2031,6 +2048,12 @@ async function ensureBackendServicesRunning() {
   if (!pending.length) return
   for (const key of pending) backendServiceStartAttempted.add(key) // before any await — see the race note above
   ensureGeneratedSecrets() // INTERNAL_SERVICE_SECRET must exist before any service starts
+  ensureCacheSettings() // read once by each service at start
+  try {
+    await ensureLocalDatabase() // MONGODB_URI must point at a running database
+  } catch (e) {
+    warn(e.message)
+  }
 
   // Identity, not liveness: "something answers on the port → leave it
   // alone" was the rule here; confirmed live: ports 4000–4002 were held for
@@ -2064,6 +2087,15 @@ async function ensureBackendServicesRunning() {
     // with that run, so it keeps serving whatever code existed when it
     // started (confirmed live: maze-service up since 08:49 while its agent
     // changed the code at 19:52) — restart it under this run's watcher.
+    // This process already runs (or watches) this service. Stop it first.
+    // Overwriting its handle used to leave its file watcher alive.
+    const previousHandle = backendServiceHandles.get(key)
+    if (previousHandle) {
+      try { previousHandle.stop() } catch {}
+      backendServiceHandles.delete(key)
+      await waitForPortFree(port)
+    }
+
     const holder = getPortListenerPid(port)
     if (holder) {
       if (classifyBackendListener(holder, dir) !== "ours") {
@@ -2081,6 +2113,8 @@ async function ensureBackendServicesRunning() {
       if (!existsSync("docs")) mkdirSync("docs", { recursive: true })
       const logPath = `docs/backend-${key}-dev-server.log`
       const logFd = openSync(logPath, "a")
+      // Rebuilt on every restart, so the database is always the current one.
+      const buildEnv = () => ({ ...process.env, CI: "1", ...sharedBackendEnv(), ...devPortEnvFor(dir), ...backendDbEnv(), PORT: String(port) })
       const spawnOpts = {
         cwd: dir,
         detached: true,
@@ -2092,7 +2126,7 @@ async function ensureBackendServicesRunning() {
         // backendDbEnv(): the verification database while one is active.
         // sharedBackendEnv(): MONGODB_URI etc. even if this service's own
         // config never loads the shared file.
-        env: { ...process.env, CI: "1", ...sharedBackendEnv(), ...devPortEnvFor(dir), ...backendDbEnv(), PORT: String(port) },
+        env: buildEnv(),
       }
 
       // Windows only: same reasoning as the frontend's own Vite bypass
@@ -2119,7 +2153,7 @@ async function ensureBackendServicesRunning() {
         // See startSelfWatchedBackendService()'s own comment — this does its
         // own spawning/restarting/logging entirely, deliberately not tsx's
         // "watch" subcommand, so skip the generic child.unref()/log() below.
-        startSelfWatchedBackendService(key, dir, tsxCli, devEntry, spawnOpts, port, logPath)
+        startSelfWatchedBackendService(key, dir, tsxCli, devEntry, spawnOpts, port, logPath, buildEnv)
         continue
       }
       let child
@@ -3712,8 +3746,13 @@ async function checkLlmAccount() {
 
 // Keeps the machine from idle-sleeping for as long as this process runs —
 // agents work for long stretches with nobody touching the mouse, and an
-// idle sleep froze the whole run. The display may still turn off, and
-// closing a laptop lid still sleeps (that's the human choosing to stop).
+// idle sleep froze the whole run. Closing a laptop lid still sleeps
+// (that's the human choosing to stop).
+// On Windows the display is kept on too. Confirmed live: on a Modern
+// Standby (S0 low power idle) machine, the idle display-off itself enters
+// standby ("Reason: Idle Timeout", Kernel-Power 506) and suspends desktop
+// processes. ES_SYSTEM_REQUIRED alone was held the whole time and didn't
+// prevent it — the run just froze until someone touched the mouse.
 // Each helper watches THIS process's pid and exits with it, so a crash or
 // kill can never leave the machine stuck awake; process exit also kills it.
 function keepSystemAwake() {
@@ -3721,11 +3760,12 @@ function keepSystemAwake() {
   let helper = null
   try {
     if (process.platform === "win32") {
-      // ES_CONTINUOUS | ES_SYSTEM_REQUIRED — held by this PowerShell thread
-      // until it exits, which Wait-Process ties to our own exit.
+      // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED — held by
+      // this PowerShell thread until it exits, which Wait-Process ties to
+      // our own exit.
       const script = [
         `Add-Type -Namespace AgentHub -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'`,
-        `[AgentHub.Power]::SetThreadExecutionState([uint32]"0x80000001") | Out-Null`,
+        `[AgentHub.Power]::SetThreadExecutionState([uint32]"0x80000003") | Out-Null`,
         `try { Wait-Process -Id ${pid} } catch {}`,
       ].join("; ")
       helper = spawn("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { stdio: "ignore", windowsHide: true })
@@ -4120,7 +4160,7 @@ function lanEnvForApk(ip) {
 // addresses lanEnvForApk() found — when it found none, they all passed and
 // an APK that couldn't reach the backend was reported ready. Returns a
 // problem, or null when the build calls this computer at `lanIp`.
-function bundledBackendProblem(publicDir, lanIp) {
+function bundleText(publicDir) {
   let text = ""
   const walk = (d) => {
     let entries = []
@@ -4132,6 +4172,9 @@ function bundledBackendProblem(publicDir, lanIp) {
     }
   }
   walk(publicDir)
+  return text
+}
+function bundledBackendProblem(text, lanIp) {
   if (!text || text.includes(`//${lanIp}:`)) return null
   const called = [...new Set(text.match(new RegExp(`https?:\\/\\/${HOST_ALIASES}:\\d+`, "g")) || [])]
   return `the app's web build doesn't call the backend on this computer (${lanIp}) — it calls ${called.length ? called.join(", ") : "no backend address agent-hub could find"}, which a phone can't reach. Agent-hub points the frontend at this computer through its API URL env var, which it finds by its localhost default (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:4000' in frontend/src); keep that default in that form.`
@@ -4253,16 +4296,38 @@ function latestBuildToolsDir(sdk) {
   return versions.length ? join(root, versions[0]) : null
 }
 
+// The language the app asks its phrases in (PHRASES_LANG = 'he' in the
+// frontend's phrases service, by the UI rules) — "en" when not found.
+function appPhrasesLang() {
+  for (const file of configSourceFiles(join("frontend", "src"))) {
+    try {
+      const lang = readFileSync(file, "utf-8").match(/\bPHRASES_LANG\b[^=\n]*=\s*['"`]([\w-]+)['"`]/)?.[1]
+      if (lang) return lang
+    } catch {}
+  }
+  return "en"
+}
+
 // Checks, from this computer, what the phone will hit: every backend
-// origin baked into the APK must answer, and must allow the app's own
-// origin (http://localhost — see allowLanHttpInApkBuild) through CORS. A
-// CORS preflight is what the WebView sends first. Confirmed live: an APK
-// reported "ready" whose every API call the gateway rejected — its CORS
-// allowed only the dev server's http://localhost:5173. Returns problems.
+// origin baked into the APK (`origins`, read from the built bundle) must
+// answer, must allow the app's own origin (http://localhost — see
+// allowLanHttpInApkBuild) through CORS — a CORS preflight is what the
+// WebView sends first — and must serve the app's text: GET /api/phrases is
+// the first call the app makes, and without it every screen shows raw
+// phrase keys. Confirmed live: an APK reported "ready" whose every API call
+// the gateway rejected — its CORS allowed only the dev server's
+// http://localhost:5173; and one whose preflight passed while the service
+// behind /api/phrases was down, so the phone showed keys. Before, the
+// origins came from every "env var with a localhost default" in the
+// frontend — the Playwright config's E2E_BASE_URL (:5180) among them — so
+// the check warned about a port the app never calls. Returns problems.
 // `appOrigin`: http://localhost for the Android build, capacitor://localhost for iOS.
-async function checkApkBackendAccess(lanEnv, appOrigin = "http://localhost") {
-  const origins = [...new Set(Object.values(lanEnv).map((v) => { try { return new URL(v).origin } catch { return null } }).filter(Boolean))]
+const APP_TEXT_PROBLEM = "doesn't serve the app's text"
+async function checkApkBackendAccess(origins, appOrigin = "http://localhost") {
   const problems = []
+  let phrasesOk = false
+  const phraseFailures = []
+  const lang = appPhrasesLang()
   for (const origin of origins) {
     let res
     try {
@@ -4279,16 +4344,56 @@ async function checkApkBackendAccess(lanEnv, appOrigin = "http://localhost") {
     if (allowed !== appOrigin && allowed !== "*") {
       problems.push(`the backend at ${origin} blocks the app through CORS — it allows ${allowed ? `"${allowed}"` : "no cross-origin requests"}, but the app's origin is "${appOrigin}". Add http://localhost, https://localhost and capacitor://localhost to the gateway's allowed CORS origins.`)
     }
+    if (phrasesOk) continue
+    try {
+      const r = await fetch(`${origin}/api/phrases?lang=${encodeURIComponent(lang)}`, { headers: { Origin: appOrigin }, signal: AbortSignal.timeout(6000) })
+      const body = r.ok ? await r.json().catch(() => null) : null
+      const count = body?.phrases && typeof body.phrases === "object" ? Object.keys(body.phrases).length : 0
+      if (count) phrasesOk = true
+      else phraseFailures.push(`${origin}/api/phrases?lang=${lang} → ${r.ok ? "no phrases in the answer" : `HTTP ${r.status}`}`)
+    } catch (e) {
+      phraseFailures.push(`${origin}/api/phrases?lang=${lang} → ${e.name === "TimeoutError" ? "no answer in 6s" : e.message}`)
+    }
+  }
+  if (origins.length && !phrasesOk && phraseFailures.length) {
+    problems.push(`the backend ${APP_TEXT_PROBLEM} (${phraseFailures.join("; ")}) — the phone would show raw phrase keys on every screen. Is phrases-service running, and does the gateway pass GET /api/phrases through without auth?`)
   }
   return problems
 }
 
+// The backend origins the built web app calls on this computer — what the
+// phone will actually hit, read from the bundle itself.
+function bundledLanOrigins(text, lanIp) {
+  const ip = lanIp.replace(/\./g, "\\.")
+  return [...new Set(text.match(new RegExp(`https?:\\/\\/${ip}:\\d+`, "g")) || [])]
+}
+
 // Everything that keeps the app off the backend: an address the phone can't
-// reach baked into the build, then the backend's own answer (CORS).
+// reach baked into the build, then the backend's own answers (reachable,
+// CORS, the app's text).
 const ANDROID_WEB_DIR = join("frontend", "android", "app", "src", "main", "assets", "public")
-async function apkBackendProblems(publicDir, lanIp, lanEnv, appOrigin) {
-  const bundled = bundledBackendProblem(publicDir, lanIp)
-  return [...(bundled ? [bundled] : []), ...(await checkApkBackendAccess(lanEnv, appOrigin))]
+async function apkBackendProblems(publicDir, lanIp, appOrigin) {
+  const text = bundleText(publicDir)
+  const bundled = bundledBackendProblem(text, lanIp)
+  return [...(bundled ? [bundled] : []), ...(await checkApkBackendAccess(bundledLanOrigins(text, lanIp), appOrigin))]
+}
+
+// A backend problem a restart may cure — a service that crashed (confirmed
+// live: one exited on "database connection failed" and stayed down) — as
+// opposed to the code's own (CORS, the address in the build).
+const isRestartableBackendProblem = (p) => /isn't reachable|doesn't serve the app's text/.test(p)
+
+// apkBackendProblems(), and when one of them is a service that's down,
+// restarts the backend services once and checks again — so the APK isn't
+// reported ready while the phone would show raw phrase keys.
+async function apkBackendProblemsAfterRestart(publicDir, lanIp, appOrigin, label) {
+  let problems = await apkBackendProblems(publicDir, lanIp, appOrigin)
+  if (problems.some(isRestartableBackendProblem)) {
+    warn(`${label}: the backend doesn't fully answer at ${lanIp} — restarting the backend services and checking again...`)
+    await restartBackendProcesses()
+    problems = await apkBackendProblems(publicDir, lanIp, appOrigin)
+  }
+  return problems
 }
 
 // ─── App icons ───────────────────────────────────────────────────────────────
@@ -4307,11 +4412,95 @@ async function apkBackendProblems(publicDir, lanIp, lanEnv, appOrigin) {
 //   icon), opaque, as the App Store requires.
 // Rendered with the project's own Playwright, like the live app gate.
 const APP_ICONS_STATE = `${STATE_DIR}/app-icons.json`
+
+// The project's Playwright chromium, installed into frontend/ when missing.
+// Confirmed live: a project whose agents never added Playwright got the
+// stock Android icon ("Playwright isn't installed in frontend/") and a
+// skipped live app gate — both only logged, nobody acted on it. Tried once
+// per run; returns { chromium } or { problem }.
+let projectChromiumAttempt = null
+function projectChromium() {
+  return (projectChromiumAttempt ??= (async () => {
+    const load = () => {
+      const projectRequire = createRequire(resolve("frontend", "package.json"))
+      for (const mod of ["@playwright/test", "playwright"]) {
+        try { return projectRequire(mod).chromium } catch {}
+      }
+      return null
+    }
+    const run = (command, args) => new Promise((done) => {
+      const child = spawn(process.platform === "win32" ? `${command}.cmd` : command, args, { cwd: "frontend", stdio: "ignore", windowsHide: true, shell: process.platform === "win32" })
+      child.on("error", () => done(false))
+      child.on("exit", (code) => done(code === 0))
+    })
+    if (!existsSync(join("frontend", "package.json"))) return { problem: "there's no frontend/package.json to install Playwright into" }
+    let chromium = load()
+    if (!chromium) {
+      log("Playwright isn't installed in frontend/ — installing it (renders the app icons, runs the live app gate)...")
+      if (!(await run("npm", ["install", "--save-dev", "@playwright/test"])) || !(chromium = load())) {
+        projectChromiumAttempt = null // a later call may succeed (e.g. network back)
+        return { problem: "Playwright isn't installed in frontend/ and installing it failed (npm --prefix frontend i -D @playwright/test)" }
+      }
+    }
+    try {
+      await (await chromium.launch()).close()
+    } catch {
+      log("Installing Playwright's Chromium browser...")
+      if (!(await run("npx", ["playwright", "install", "chromium"]))) {
+        projectChromiumAttempt = null
+        return { problem: "Playwright's Chromium couldn't be installed (npx playwright install chromium in frontend/)" }
+      }
+    }
+    return { chromium }
+  })())
+}
 const ANDROID_DENSITIES = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 }
 const IOS_APP_ICON_SET = join("frontend", "ios", "App", "App", "Assets.xcassets", "AppIcon.appiconset")
 
 function appIconSource() {
   return [join("frontend", "public", "favicon.svg"), join("docs", "design", "favicon.svg")].find((p) => existsSync(p)) || null
+}
+
+// What's wrong with the web app's favicon, checked on disk. Confirmed live:
+// for 20 tasks the Frontend Agent reported "Favicon: already present" while
+// frontend/public/ didn't even exist, and on a Figma project with no logo SVG
+// in the cache, "none in design source" ended the matter. The app shipped
+// without a favicon, and the mobile builds had nothing to make app icons from.
+function faviconProblems() {
+  const indexHtml = join("frontend", "index.html")
+  if (!existsSync(indexHtml)) return []
+  const problems = []
+  const svg = join("frontend", "public", "favicon.svg")
+  if (!existsSync(svg)) problems.push("frontend/public/favicon.svg doesn't exist")
+  const html = readFileSync(indexHtml, "utf-8")
+  const links = [...html.matchAll(/<link\b[^>]*\brel\s*=\s*["'](?:shortcut\s+)?icon["'][^>]*>/gi)].map((m) => m[0])
+  if (!links.length) problems.push(`frontend/index.html has no <link rel="icon">`)
+  else if (!links.some((l) => /href\s*=\s*["']\/favicon\.svg["']/i.test(l))) problems.push(`frontend/index.html's <link rel="icon"> doesn't point at /favicon.svg (${links[0]})`)
+  if (existsSync(join("frontend", "public", "vite.svg")) || /vite\.svg/.test(html)) problems.push("the Vite scaffold's default icon (vite.svg) is still there")
+  return problems
+}
+
+function faviconReport(problems) {
+  if (!problems.length) return `# Favicon — PASS\n\nfrontend/public/favicon.svg exists and frontend/index.html links it.\n\nFINDINGS: 0\nSTATUS: DONE\n`
+  const designer = orchestratorConfig.designSource === "DESIGNER_AGENT"
+  const figmaSvg = orchestratorConfig.designSource === "FIGMA" && figmaCacheHasSvgAssets(readFigmaManifest())
+  return [
+    `# Favicon — FAIL`,
+    ``,
+    ...problems.map((p) => `- ${p}`),
+    ``,
+    `Fix (Frontend Agent). This overrides "none in design source" in your instructions. A web app always ships with a favicon, and the Android/iOS app icons are made from it:`,
+    designer
+      ? `1. Copy docs/design/favicon.svg to frontend/public/favicon.svg as-is.`
+      : figmaSvg
+        ? `1. Use the app's logo mark from ${FIGMA_CACHE_DIR}/assets/ (an SVG) as frontend/public/favicon.svg. If there's no logo mark there, follow step 2.`
+        : `1. The design source has no logo file.`,
+    `2. Without one, draw the logo mark the app already shows (the brand mark in the header, e.g. a LogoMark component) as a standalone SVG: the same shape and colors, square viewBox, shapes and <path>s only (no <text>, fonts or external references). This isn't inventing a mark. It's the one the human already sees in the app, and they'll be told so they can swap it.`,
+    `3. Link it from frontend/index.html: <link rel="icon" type="image/svg+xml" href="/favicon.svg" />. Delete frontend/public/vite.svg and any link to it.`,
+    ``,
+    `FINDINGS: ${problems.length}`,
+    `STATUS: BLOCKED`,
+  ].join("\n")
 }
 
 // What generateAppIcons(platform) writes: [{ file, size, scale, round?, transparent? }].
@@ -4350,12 +4539,8 @@ async function generateAppIcons(platform) {
   if (!appIconsStale(platform)) return null
   const jobs = appIconJobs(platform)
   if (!jobs.length) return `${join(IOS_APP_ICON_SET, "Contents.json")} lists no icon files, so the app keeps the default icon`
-  let chromium
-  const projectRequire = createRequire(resolve("frontend", "package.json"))
-  for (const mod of ["@playwright/test", "playwright"]) {
-    try { chromium = projectRequire(mod).chromium; break } catch {}
-  }
-  if (!chromium) return "Playwright isn't installed in frontend/ (npm --prefix frontend i -D @playwright/test), so the app keeps the default icon"
+  const { chromium, problem } = await projectChromium()
+  if (!chromium) return `${problem}, so the app keeps the default icon`
   const svg = readFileSync(source)
   let browser
   try {
@@ -4414,7 +4599,7 @@ async function buildAndroidApk() {
   const currentIp = await lanIpAddress()
   if (ANDROID_APK?.state === "ready" && !appIconsStale("android") && buildUpToDate(ANDROID_BUILD_STATE, buildFingerprint(currentIp), [resolve(APK_OUTPUT_DIR, `${basename(process.cwd())}-debug.apk`)])) {
     // Same APKs — but the backend may have changed since, so check it again (cheap).
-    const backendProblems = currentIp ? await apkBackendProblems(ANDROID_WEB_DIR, currentIp, lanEnvForApk(currentIp)) : []
+    const backendProblems = currentIp ? await apkBackendProblemsAfterRestart(ANDROID_WEB_DIR, currentIp, "http://localhost", "Android APK") : []
     ANDROID_APK = { ...ANDROID_APK, lanIp: currentIp, backendProblems }
     log("Android APKs are up to date with the code — not rebuilding.")
     return
@@ -4525,7 +4710,7 @@ async function buildAndroidApk() {
     warn(`Release APK not produced: ${releaseError}.`)
   }
 
-  const backendProblems = lanIp ? await apkBackendProblems(ANDROID_WEB_DIR, lanIp, lanEnv) : []
+  const backendProblems = lanIp ? await apkBackendProblemsAfterRestart(ANDROID_WEB_DIR, lanIp, "http://localhost", "Android APK") : []
   ANDROID_APK = {
     state: "ready",
     builtAt: new Date().toISOString(),
@@ -4704,7 +4889,7 @@ async function buildIosApp() {
     testflight = uploaded ? { state: "uploaded" } : { state: "failed", error: `${archived ? "the upload" : "the archive"} failed — see ${IOS_BUILD_LOG}` }
   }
 
-  const backendProblems = lanIp ? await apkBackendProblems(join("frontend", "ios", "App", "App", "public"), lanIp, lanEnv, "capacitor://localhost") : []
+  const backendProblems = lanIp ? await apkBackendProblemsAfterRestart(join("frontend", "ios", "App", "App", "public"), lanIp, "capacitor://localhost", "iOS app") : []
   IOS_APP = { state: "ready", builtAt: ts(), lanIp, simulatorZip, testflight, testflightConfigured: Boolean(cfg), backendProblems }
   recordBuild(IOS_BUILD_STATE, buildFingerprint(lanIp)) // after the build — it edits Info.plist itself
   log(`iOS Simulator build ready: ${simulatorZip}`)
@@ -4750,17 +4935,19 @@ function recordBuild(stateFile, fingerprint) {
 const ANDROID_BUILD_STATE = `${STATE_DIR}/android-build.json`
 const IOS_BUILD_STATE = `${STATE_DIR}/ios-build.json`
 
-// When the post-build check finds the backend blocking the mobile app
-// through CORS, that's a code fix, not just a warning: it becomes a backlog
-// task, run through the normal pipeline right away; the apps are rebuilt and
-// re-checked afterwards. Confirmed live: the check reported it in the Chat,
-// and the human still found out from a CORS error on the phone. Capped like
-// the security audit, so a fix that doesn't take can't loop forever.
-// Returns true if it added a task.
+// When the post-build check finds the mobile app can't use the backend —
+// CORS, an address in the build the phone can't reach, or a backend that
+// still doesn't serve the app's text after a restart — that's a code fix,
+// not just a warning: it becomes a backlog task, run through the normal
+// pipeline right away; the apps are rebuilt and re-checked afterwards.
+// Confirmed live: the check reported it in the Chat, and the human still
+// found out from the phone — a CORS error, or raw phrase keys on every
+// screen, fixed only once they asked. Capped like the security audit, so a
+// fix that doesn't take can't loop forever. Returns true if it added a task.
 const MOBILE_CORS_STATE = `${STATE_DIR}/mobile-cors.json`
-const MOBILE_CORS_TASK_TITLE = "Let the mobile app reach the backend (CORS)"
+const MOBILE_CORS_TASK_TITLE = "Let the mobile app reach the backend"
 function queueMobileBackendFix() {
-  const problems = [...(ANDROID_APK?.backendProblems || []), ...(IOS_APP?.backendProblems || [])].filter((p) => /CORS/.test(p))
+  const problems = [...new Set([...(ANDROID_APK?.backendProblems || []), ...(IOS_APP?.backendProblems || [])])]
   let state = {}
   try { state = JSON.parse(readFileSync(MOBILE_CORS_STATE, "utf-8")) } catch {}
   mkdirSync(STATE_DIR, { recursive: true })
@@ -4778,11 +4965,19 @@ function queueMobileBackendFix() {
     return false
   }
   const services = BACKEND_SERVICE_KEYS.filter((k) => existsSync(join("backend", k, "package.json")))
+  const inBuild = problems.some((p) => /web build doesn't call the backend/.test(p))
+  const onBackend = problems.some((p) => !/web build doesn't call the backend/.test(p))
+  const guidance = [
+    ...(problems.some((p) => /CORS/.test(p)) ? [`allow the app's origins http://localhost, https://localhost and capacitor://localhost next to the web frontend's origin, never "*"`] : []),
+    ...(problems.some(isRestartableBackendProblem) ? [`make the gateway answer on this computer's network address and GET /api/phrases return the app's text without auth, through a restart — find why a service is down or the route fails (its log in docs/backend-*-dev-server.log)`] : []),
+    ...(inBuild ? [`keep the frontend's API base URL as import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:<gateway port>' so the app build can point it at this computer`] : []),
+  ]
+  const scope = [...(onBackend ? services : []), ...(inBuild ? ["frontend"] : []), "qa", "security"]
   const text = readFileSync(BACKLOG_FILE, "utf-8")
-  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${MOBILE_CORS_TASK_TITLE} — allow the app's origins http://localhost, https://localhost and capacitor://localhost next to the web frontend's origin, never "*"; found by the build check: ${problems.join(" ").replace(/\|/g, "/")} | scope: ${[...services, "qa", "security"].join(",")}\n`)
+  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${MOBILE_CORS_TASK_TITLE} — ${guidance.join("; ")}; found by the build check: ${problems.join(" ").replace(/\|/g, "/")} | scope: ${scope.join(",")}\n`)
   writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds: fixRounds + 1 }, null, 2))
-  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The backend blocks the mobile app (CORS) — added a backlog task to fix it; it runs now, and the apps are rebuilt and re-checked afterwards.`, status: "addressed" })
-  log("The backend blocks the mobile app (CORS) — added a fix task to the backlog.")
+  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The mobile app can't use the backend — added a backlog task to fix it; it runs now, and the apps are rebuilt and re-checked afterwards.`, status: "addressed" })
+  log("The mobile app can't use the backend — added a fix task to the backlog.")
   return true
 }
 
@@ -4976,6 +5171,9 @@ async function main() {
     "*.p8",
     "*.p12",
     "*.mobileprovision",
+    // The "save everything locally" database's data and log.
+    ".local-db/",
+    "docs/local-db.log",
   ]
   function ensureGitignoreCoversSetupFiles() {
     const existing = existsSync(".gitignore") ? readFileSync(".gitignore", "utf-8") : ""
@@ -5079,6 +5277,15 @@ async function main() {
   await checkPrerequisites()
   adoptSetupSecrets() // before any backend service or seed script starts
   ensureGeneratedSecrets()
+  ensureCacheSettings()
+  // Before any agent runs too — agents' own checks connect to MONGODB_URI.
+  if (BACKEND_SERVICE_KEYS.length) {
+    try {
+      await ensureLocalDatabase()
+    } catch (e) {
+      warn(e.message)
+    }
+  }
   // Said now, not hours later when the backlog finishes and the build fails.
   if (androidTargeted()) {
     const { missing } = androidToolchain()
@@ -5488,6 +5695,8 @@ async function main() {
     const liveGatePath = reports.qa.replace(/-qa\.md$/, "") + "-live-gate.md"
     const secretScanPath = reports.qa.replace(/-qa\.md$/, "") + "-secret-scan.md"
     const apiDocsPath = reports.qa.replace(/-qa\.md$/, "") + "-api-docs.md"
+    const faviconPath = reports.qa.replace(/-qa\.md$/, "") + "-favicon.md"
+    const faviconExistedBefore = existsSync(join("frontend", "public", "favicon.svg"))
 
     // Verification (QA + Security + the live gate) runs in a loop: a
     // finding is sent back to the agents that own the broken code, the
@@ -5531,7 +5740,7 @@ async function main() {
         } catch (e) {
           if (!(e instanceof AgentBlockedError)) throw e
           parallelActiveKeys = null
-          const verificationReports = [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath]
+          const verificationReports = [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath, faviconPath]
           const findings = collectVerificationFindings(verificationReports)
           const failedReports = failedVerificationReports(verificationReports)
           const failedFindingKeys = failedReports.flatMap((p) => findingKeys(readFileSync(p, "utf-8")).map((k) => `${p}\n${k}`))
@@ -5617,7 +5826,7 @@ async function main() {
             }
           }
           // Fresh verification: every report reruns, against restarted services.
-          for (const p of [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath]) {
+          for (const p of [reports.qa, reports.security, liveGatePath, secretScanPath, apiDocsPath, faviconPath]) {
             for (const f of [p, `${p}.blocked.md`]) if (existsSync(f)) rmSync(f)
           }
           await restartServicesForRecheck()
@@ -5626,6 +5835,13 @@ async function main() {
     } finally {
       postHumanActions(humanActionsIn(reports.security), `task "${task.title}"`)
       await switchToDevelopmentDb()
+    }
+    // An agent made the favicon this task. Without a Designer and without a
+    // mark in the design source, it's drawn from the logo in the UI, so the
+    // human gets to see it and swap it.
+    if (!faviconExistedBefore && existsSync(join("frontend", "public", "favicon.svg"))) {
+      const favicon = resolve("frontend", "public", "favicon.svg")
+      appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🖼 "${task.title}" added the app's favicon: ${favicon}. It's also the source for the Android/iOS app icons. If it isn't the mark you want, replace that file (an SVG) and the next build uses yours.`, status: "addressed" })
     }
 
     async function runVerification() {
@@ -5658,7 +5874,11 @@ async function main() {
     const apiDocGaps = findApiBehaviorGaps(BACKEND_SERVICE_KEYS.filter((k) => inScope(task, k)))
     ensureDirFor(apiDocsPath)
     writeFileSync(apiDocsPath, apiBehaviorReport(apiDocGaps))
-    const liveFrontendUrl = (await isOurFrontendUp(FRONTEND_DEV_URL)) ? FRONTEND_DEV_URL : null
+    // The favicon, checked on disk, not taken from the agent's word.
+    const faviconGaps = inScope(task, "frontend") ? faviconProblems() : []
+    ensureDirFor(faviconPath)
+    writeFileSync(faviconPath, faviconReport(faviconGaps))
+    const liveFrontendUrl =(await isOurFrontendUp(FRONTEND_DEV_URL)) ? FRONTEND_DEV_URL : null
     // Only meaningful when BOTH are actually running this task — if one is
     // out of scope, the other is genuinely solo and gets its own ordinary
     // single-key event exactly as before.
@@ -5751,6 +5971,10 @@ async function main() {
       const services = apiDocGaps.map((g) => g.key).join(", ")
       printRed(`API behavior docs out of step with the contract for ${services} — see ${apiDocsPath}`)
       throw new AgentBlockedError(`API behavior docs are out of step with the contract for ${services} — see ${apiDocsPath}`)
+    }
+    if (faviconGaps.length) {
+      printRed(`Favicon: ${faviconGaps.join("; ")} — see ${faviconPath}`)
+      throw new AgentBlockedError(`The app has no working favicon — see ${faviconPath}`)
     }
     }
 
@@ -6718,12 +6942,8 @@ async function runLiveAppGate() {
     return { ok: false, results: [{ route: "/", problems: [`the frontend dev server isn't answering at ${FRONTEND_DEV_URL} (see docs/frontend-dev-server.log)`] }] }
   }
 
-  let chromium
-  const projectRequire = createRequire(resolve("frontend", "package.json"))
-  for (const mod of ["@playwright/test", "playwright"]) {
-    try { chromium = projectRequire(mod).chromium; break } catch {}
-  }
-  if (!chromium) return { skipped: "Playwright isn't installed in frontend/ (npm --prefix frontend i -D @playwright/test)" }
+  const { chromium, problem } = await projectChromium()
+  if (!chromium) return { skipped: problem }
 
   let browser
   try {
@@ -6794,7 +7014,7 @@ function collectVerificationFindings(paths) {
 // gives one empty key: the report path alone stands for its findings.
 function findingKeys(text) {
   const section = text.match(/^##\s+Findings\s*$([\s\S]*?)(?=^##\s|^\s*FINDINGS\s*:|(?![\s\S]))/im)?.[1]
-    ?? (/^# (?:Live app gate|Secret scan|API behavior docs)\b/m.test(text) ? text : null)
+    ?? (/^# (?:Live app gate|Secret scan|API behavior docs|Favicon)\b/m.test(text) ? text : null)
   if (section === null) return [""]
   const keys = section.split("\n")
     .filter((l) => /^\s*(?:#{3,4}\s|[-*]\s|\d+\.\s)/.test(l))
@@ -6864,9 +7084,40 @@ async function restartServicesForRecheck() {
   await ensureFrontendDevServerRunning({ restart: true }).catch(() => {})
 }
 
+// A 429 from the app's own backend during the gate. Rate limiters count per
+// client IP, and every orchestrator check (QA's e2e and smoke runs, Security's
+// tests, then the gate) comes from 127.0.0.1. Confirmed live: QA + Security
+// used up the gateway's 300-per-15-min budget in the same pass, so the gate's
+// first request already got a 429. Every route "failed", and a fix round
+// went to agents who had nothing to fix.
+const RATE_LIMITED_PROBLEM = /^HTTP 429:|status of 429\b/
+
+function gateHitRateLimit(gate) {
+  return !gate.skipped && gate.results.some((r) => r.problems.some((p) => RATE_LIMITED_PROBLEM.test(p)))
+}
+
+// Restarts the backend processes only, which resets in-memory rate-limit
+// counters. Unlike restartBackendServicesOnCurrentDb(), it leaves the
+// database as it is.
+async function restartBackendProcesses() {
+  for (const key of BACKEND_SERVICE_KEYS) stopBackendService(key)
+  await new Promise((r) => setTimeout(r, 1000))
+  await ensureBackendServicesRunning().catch(() => {})
+}
+
 async function runLiveAppGateOrThrow(reportPath) {
   log(`Live app gate: opening every route of ${FRONTEND_DEV_URL} in a real browser...`)
-  const gate = await runLiveAppGate()
+  let gate = await runLiveAppGate()
+  // One retry on fresh processes. A 429 that comes back with zero earlier
+  // traffic is the app's own fault (e.g. a page that floods an endpoint),
+  // so it stays a real failure.
+  if (gateHitRateLimit(gate)) {
+    warn(`Live app gate: the app's backend answered 429 (rate limit). Earlier checks in this pass came from the same IP and used up its budget. Restarting the backend services to reset the counters, then opening every route again...`)
+    emitEvent("environment-restart", "orchestrator", "Rate limit used up by earlier checks — restarting the services and running the live gate again")
+    await restartBackendProcesses()
+    gate = await runLiveAppGate()
+    if (gateHitRateLimit(gate)) warn(`Live app gate: still 429 right after a fresh restart. The app itself goes over its own rate limit when its pages open, so that's a real finding.`)
+  }
   const services = backendServicesLiveSummary()
 
   if (gate.skipped) {
@@ -8598,11 +8849,100 @@ function ensureGeneratedSecrets() {
   log(`Generated ${added.join(" and ")} in ${sharedEnvPath()}.`)
 }
 
+// The server-side list cache (cache-layer skill): the code is always built,
+// CACHE_ENABLED switches it on. Seeded once from the setup answer
+// (.setup-config.json's cacheEnabled) — a key already in the shared file is
+// the human's later choice and is never overwritten. Read by each service at
+// start, so a change takes a restart. CACHE_DRIVER stays "memory" until the
+// app runs on more than one instance (then "redis" + REDIS_URL).
+function ensureCacheSettings() {
+  if (!existsSync(SHARED_BACKEND_DIR)) return // no backend in this project (yet)
+  const shared = readEnvFile(sharedEnvPath())
+  const defaults = { CACHE_ENABLED: setupCacheEnabled() ? "true" : "false", CACHE_DRIVER: "memory" }
+  const added = Object.keys(defaults).filter((key) => !(key in shared))
+  if (!added.length) return
+  for (const key of added) shared[key] = defaults[key]
+  writeFileSync(sharedEnvPath(), Object.entries(shared).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", "utf-8")
+  log(`Server list cache: CACHE_ENABLED=${shared.CACHE_ENABLED} in ${sharedEnvPath()} (change it there and restart the services to switch).`)
+}
+
+function setupCacheEnabled() {
+  try { return JSON.parse(readFileSync(".setup-config.json", "utf-8")).cacheEnabled === true } catch { return false }
+}
+
 // The project's database name: its setup name as a slug, else the folder name.
 function projectDbName() {
   let name = ""
   try { name = JSON.parse(readFileSync(".setup-config.json", "utf-8")).projectName || "" } catch {}
   return (name || basename(process.cwd())).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "app"
+}
+
+// ─── Local database ("save everything locally" at setup) ────────────────────
+// No connection string at setup means a real mongod run from this project's
+// own .local-db/ folder (development/local-db.js) — never a hand-rolled JSON
+// or in-memory store. The backend code is identical to the real-cluster
+// case (Mongoose models, MONGODB_URI, the -verify database), so moving to a
+// real database later is just replacing MONGODB_URI in backend/.env.shared.
+// Confirmed live: the old "use local db" choice staged a localhost URI and
+// assumed a MongoDB was installed; there wasn't one, and the agents worked
+// around it with unstructured local files.
+const LOCAL_DB_DIR = ".local-db"
+const LOCAL_DB_DEFAULT_PORT = 27117
+const LOCAL_DB_LOG = "docs/local-db.log"
+const LOCAL_MONGO_URI = /^mongodb:\/\/(?:127\.0\.0\.1|localhost):(\d+)\//i
+
+function setupDatabaseMode() {
+  try { return JSON.parse(readFileSync(".setup-config.json", "utf-8")).database || "" } catch { return "" }
+}
+
+// The mongod on `port` is this project's own — its --dbpath is our .local-db.
+function isOurLocalDb(pid) {
+  const norm = (s) => s.replace(/\\/g, "/").toLowerCase()
+  return norm(getProcessCommandLine(pid)).includes(norm(resolve(LOCAL_DB_DIR)))
+}
+
+async function ensureLocalDatabase() {
+  if (setupDatabaseMode() !== "local") return
+  const shared = readEnvFile(sharedEnvPath())
+  const current = shared.MONGODB_URI || ""
+  const match = current.match(LOCAL_MONGO_URI)
+  if (current && !match) return // the human switched to a real database — use it
+
+  let port = match ? Number(match[1]) : LOCAL_DB_DEFAULT_PORT
+  let holder = getPortListenerPid(port)
+  if (holder && isOurLocalDb(holder)) {
+    // Already up from an earlier run.
+  } else {
+    while (holder) holder = getPortListenerPid(++port) // someone else's — take the next free one
+    log(`Starting the local database (data in ${LOCAL_DB_DIR}/; the first start downloads MongoDB once, ~100 MB)...`)
+    mkdirSync("docs", { recursive: true })
+    const logFd = openSync(LOCAL_DB_LOG, "a")
+    const child = spawn(process.execPath, [join(PACKAGE_DIR, "local-db.js"), resolve(LOCAL_DB_DIR), String(port)], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+      windowsHide: true,
+    })
+    closeSync(logFd)
+    let exited = null
+    child.once("exit", (code) => { exited = code ?? "signal" })
+    const deadline = Date.now() + 10 * 60 * 1000 // the one-time download can be slow
+    while (!getPortListenerPid(port)) {
+      if (exited !== null || Date.now() > deadline) {
+        const tail = existsSync(LOCAL_DB_LOG) ? readFileSync(LOCAL_DB_LOG, "utf-8").split(/\r?\n/).slice(-15).join("\n") : ""
+        throw new Error(`The local database didn't start (see ${LOCAL_DB_LOG}).\n${tail}`)
+      }
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    child.unref()
+    log(`Local database running on port ${port}.`)
+  }
+
+  const uri = `mongodb://127.0.0.1:${port}/${projectDbName()}`
+  if (uri !== current) {
+    shared.MONGODB_URI = uri
+    mkdirSync(SHARED_BACKEND_DIR, { recursive: true })
+    writeFileSync(sharedEnvPath(), Object.entries(shared).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", "utf-8")
+  }
 }
 
 // The shared backend config, for a backend process's environment — so every
@@ -8634,6 +8974,7 @@ async function ensureBackendEnv(serviceDir) {
   if (keys.length === 0) return
 
   ensureGeneratedSecrets() // generated secrets are never asked for below
+  ensureCacheSettings()
   const sharedPath = sharedEnvPath()
   const shared = readEnvFile(sharedPath)
   let sharedChanged = false
@@ -8665,8 +9006,8 @@ async function ensureBackendEnv(serviceDir) {
       // the ask-loop below, or the migration branch right under this one),
       // never a raw copy of the scaffold's unfilled template. Comparing
       // against defaultValue used to punish the one case that legitimately
-      // *equals* it: a human who chose "use local db" during setup gets
-      // exactly `mongodb://localhost:27017/<slug>` staged for them — which
+      // *equals* it: a localhost URI deliberately chosen (then, the old
+      // "use local db" setup answer; now, ensureLocalDatabase()'s own) — which
       // is visually identical to a typical unfilled placeholder — so every
       // service after the first one to consume it re-asked "we need a real
       // URI" for a value that was already deliberately confirmed. Confirmed

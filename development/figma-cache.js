@@ -276,7 +276,11 @@ function writeIndex(manifest) {
     `Kept in step with the Figma file by the orchestrator — never call the Figma API yourself; read from here.`,
     `For each screen: read the outline whole (every element, with size, layout, colors, typography and text — build all of`,
     `them), view the PNG (the visual truth), and look up exact values in the JSON when the outline isn't enough — it's too`,
-    `big to read whole. Named color/text styles are in styles.json. Icons and logos are SVGs in assets/ — use them as-is, don't redraw them.`,
+    `big to read whole. Named color/text styles are in styles.json.`,
+    figmaCacheHasSvgAssets(manifest)
+      ? `Icons and logos are SVGs in assets/ — use them as-is, don't redraw them.`
+      // Confirmed live: this line used to claim SVGs that weren't there.
+      : `No icon or logo SVGs could be fetched yet (assets/ holds only image fills). Use the icon library's closest match for each icon.`,
     ``,
     `## Screens`,
     ``,
@@ -311,20 +315,31 @@ function renderRetryAt(error) {
 }
 
 // Renders `targets` (screens with their `node`) to PNG and fetches the icons
-// and images inside them; sets `png`/`assets` on each target it got. Returns
-// the last error, or null. A failed batch doesn't lose the others' renders.
+// and images inside them; sets `png`/`assets`/`assetsMissing` on each target.
+// A target that already has a current PNG (`png` set, not `changed`) is only
+// checked for missing assets. Returns the last error, or null. A failed batch
+// doesn't lose the others' renders.
 async function renderScreens(targets, fileKey, token) {
   const registry = new Map()
   const assetsByScreen = new Map(targets.map((s) => [s.id, collectAssets(s.node, registry)]))
-  const svgAssets = [...registry.values()].filter((a) => a.kind === "svg").slice(0, MAX_ASSETS)
-  const pngAssets = [...registry.values()].filter((a) => a.kind === "png").slice(0, MAX_ASSETS)
   const assetFile = (a, ext) => `${slugFor(a.name, a.id)}.${ext}`
-  // Every call here counts against the scarce content quota — screens go in a
-  // few batches, the (small) assets in one call per format.
+  // Already downloaded on an earlier run: no quota spent on it again.
+  for (const a of registry.values()) {
+    const ext = a.kind === "svg" ? "svg" : "png"
+    if (existsSync(join(ASSETS_DIR, assetFile(a, ext)))) a.file = assetFile(a, ext)
+  }
+  const svgAssets = [...registry.values()].filter((a) => a.kind === "svg" && !a.file).slice(0, MAX_ASSETS)
+  const pngAssets = [...registry.values()].filter((a) => a.kind === "png" && !a.file).slice(0, MAX_ASSETS)
+  const toRender = targets.filter((s) => !s.png || s.changed)
+  // Every call here counts against the scarce content quota. The icons go
+  // first, in one call: they're small, nothing else stands in for them (the
+  // favicon and app icons come from the logo mark), and they used to go last.
+  // Confirmed live: a 429 on an earlier call stopped the loop, the SVG call
+  // never ran, and the project got no icons, logo or favicon at all.
   const calls = []
-  for (let i = 0; i < targets.length; i += RENDER_BATCH) calls.push({ format: "png", items: targets.slice(i, i + RENDER_BATCH).map((s) => ({ id: s.id, screen: s })) })
-  if (pngAssets.length) calls.push({ format: "png", items: pngAssets.map((a) => ({ id: a.id, asset: a })) })
   if (svgAssets.length) calls.push({ format: "svg", items: svgAssets.map((a) => ({ id: a.id, asset: a })) })
+  for (let i = 0; i < toRender.length; i += RENDER_BATCH) calls.push({ format: "png", items: toRender.slice(i, i + RENDER_BATCH).map((s) => ({ id: s.id, screen: s })) })
+  if (pngAssets.length) calls.push({ format: "png", items: pngAssets.map((a) => ({ id: a.id, asset: a })) })
   let error = null
   for (const { format, items } of calls) {
     let res
@@ -347,10 +362,19 @@ async function renderScreens(targets, fileKey, token) {
   }
   for (const s of targets) {
     const a = assetsByScreen.get(s.id)
-    const files = [...a.svg, ...a.png].map((x) => x.file).filter(Boolean)
+    const all = [...a.svg, ...a.png]
+    const files = all.map((x) => x.file).filter(Boolean)
     if (files.length) s.assets = files
+    // Retried on later runs even when the file hasn't changed. Before, only a
+    // missing screen render got a retry, so icons lost once stayed lost.
+    s.assetsMissing = files.length < all.length
   }
   return error
+}
+
+// The cache holds at least one icon/logo as SVG.
+export function figmaCacheHasSvgAssets(manifest) {
+  return !!manifest?.screens?.some((s) => s.assets?.some((a) => a.endsWith(".svg")))
 }
 
 // Returns { status, manifest, error, changed, rendered }:
@@ -391,7 +415,9 @@ export async function syncFigmaCache({ token, fileKey, url, force = false }) {
       // An unchanged file is no reason to leave failed renders failed.
       let rendered = []
       let renderError = null
-      const unrendered = prior.screens.filter((s) => !s.png)
+      // `assetsMissing` undefined = a cache from before it was tracked: checked
+      // once. Assets already on disk cost no API call, so that check is free.
+      const unrendered = prior.screens.filter((s) => !s.png || s.assetsMissing !== false)
       if (unrendered.length && Date.now() >= new Date(prior.renderRetryAt || 0).getTime()) {
         const targets = unrendered.flatMap((s) => {
           try {
@@ -403,7 +429,10 @@ export async function syncFigmaCache({ token, fileKey, url, force = false }) {
         renderError = await renderScreens(targets, fileKey, token)
         rendered = targets.filter((t) => t.png).map((t) => t.name)
         const byId = new Map(targets.map((t) => [t.id, t]))
-        prior.screens = prior.screens.map((s) => (byId.has(s.id) ? { ...s, png: byId.get(s.id).png, assets: byId.get(s.id).assets } : s))
+        prior.screens = prior.screens.map((s) => {
+          const t = byId.get(s.id)
+          return t ? { ...s, png: t.png, assets: t.assets, assetsMissing: t.assetsMissing } : s
+        })
         prior.renderRetryAt = renderRetryAt(renderError)
       }
       writeManifest({ ...prior, checkedAt: now })
@@ -450,6 +479,7 @@ export async function syncFigmaCache({ token, fileKey, url, force = false }) {
       changedAt: !old || old.hash !== hash ? now : old.changedAt,
       png: old?.png || null,
       assets: old?.assets || [],
+      assetsMissing: old?.assetsMissing,
     }
   })
 
@@ -467,7 +497,7 @@ export async function syncFigmaCache({ token, fileKey, url, force = false }) {
   for (const f of readdirSync(SCREENS_DIR)) if (!keep.has(f)) rmSync(join(SCREENS_DIR, f), { force: true })
 
   // ── Renders: only for screens whose content changed ──
-  const changed = screens.filter((s) => s.changed || !s.png)
+  const changed = screens.filter((s) => s.changed || !s.png || s.assetsMissing !== false)
   // Until a new render lands, an existing PNG shows the previous version.
   for (const s of changed) if (s.png && s.changed) s.pngOutdated = true
   const renderError = changed.length ? await renderScreens(changed, fileKey, token) : null

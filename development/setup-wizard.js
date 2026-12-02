@@ -35,6 +35,7 @@ import { dirname, join } from "path"
 import { fileURLToPath } from "url"
 import { DESIGN_SOURCE_DIR, importDesignSource } from "./design-import.js"
 import { FIGMA_TOKEN_STEPS, checkFigmaToken } from "./figma-cache.js"
+import { runLinearSetupInTerminal } from "./linear-setup.js"
 
 // Same project-root resolution as dev-server.js: AGENT_HUB_PROJECT_ROOT when
 // run from the installed package, otherwise this repo's own root.
@@ -174,6 +175,14 @@ async function main() {
   )
   config.buildApprovalMode = buildChoice.startsWith("Stop") ? "gated" : "ungated"
 
+  // Its own question, not implied by the one above: skipping plan reviews
+  // doesn't mean skipping the final sign-off on finished work.
+  const doneChoice = await askChoice(
+    "  And when a task's agents finish and it passes QA and Security, do you want to…",
+    ["Stop and let me approve it before it's marked done (gated)", "Mark it done automatically (ungated)"]
+  )
+  config.doneApprovalMode = doneChoice.startsWith("Stop") ? "gated" : "ungated"
+
   config.projectName = await askRequired(next("Project name (used for the default database name): "))
 
   config.direction = await askChoice(next("Primary direction for the product's own UI:"), ["LTR", "RTL"])
@@ -273,17 +282,17 @@ async function main() {
   }
 
   config.issueTracker = await askChoice(next("Issue tracker:"), ["Linear", "Jira", "GitHub Issues", "None"])
-  // The identifier itself is safe to collect here (not a secret); each
-  // tracker's real API key/token stays out of this wizard entirely — same
-  // rule as the Figma URL above — added to .mcp.json as an env var
-  // during the next (LLM) step instead. NOTE: as of this writing, only
-  // Linear actually has any working integration code in this template
-  // (team-members.json, task-builder.js's ticket-assignment logic) — Jira and
-  // GitHub Issues are asked for consistency/future-proofing, but picking
-  // them doesn't wire up anything yet; NEW-PROJECT-SETUP-PROMPT.md should
-  // say so plainly rather than imply otherwise.
+  // Linear is the only tracker task-builder.js actually works with: tasks
+  // live on the board, agents take them only from the "Ready for agents"
+  // status, and move/assign them as they go. The key is never typed here —
+  // the human saves it in .env.linear and this reads it from there
+  // (linear-setup.js). Jira and GitHub Issues are still only recorded;
+  // picking them wires up nothing, and the build runs from the backlog file.
   if (config.issueTracker === "Linear") {
-    config.linearTeamId = await askRequired("  Linear Team ID: ")
+    config.linear = await runLinearSetupInTerminal(
+      { ask, choose: async (prompt, labels) => labels.indexOf(await askChoice(`  ${prompt}`, labels)) },
+      { projectName: config.projectName, designerAgent: config.designSource === "Designer agent" },
+    )
   } else if (config.issueTracker === "Jira") {
     config.jiraProjectKey = await askRequired("  Jira project key: ")
   } else if (config.issueTracker === "GitHub Issues") {
@@ -436,9 +445,10 @@ async function main() {
     rmSync("agents/designer/CLAUDE.md", { force: true })
     console.log("Deleted agents/designer/CLAUDE.md (design source isn't the Designer agent).")
   }
-  if (config.issueTracker !== "Linear" && existsSync("team-members.json")) {
+  // Which Linear user each agent works as now lives in config.linear.members.
+  if (existsSync("team-members.json")) {
     rmSync("team-members.json", { force: true })
-    console.log("Deleted team-members.json (Linear isn't the tracker).")
+    console.log("Deleted team-members.json (Linear users are kept in the config's linear.members).")
   }
 
   // The connection string (password included) lives ONLY in .setup-secrets.json.

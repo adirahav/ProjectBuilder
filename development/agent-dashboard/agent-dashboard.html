@@ -994,7 +994,7 @@
       <button id="sound-toggle">🔇 Click to enable voice cues</button>
     </div>
     <div id="status-card">
-      <div class="label"><span id="dot"></span> &nbsp;<span id="status-label">Live status</span> <span id="status-progress" class="progress-badge"></span> <span id="status-task-name"></span></div>
+      <div class="label"><span id="dot"></span> &nbsp;<span id="status-label">Live status</span> <span id="status-progress" class="progress-badge"></span> <a id="status-task-link" target="_blank" rel="noopener" hidden></a> <span id="status-task-name"></span></div>
       <div id="awaiting-input-banner">🟢 Waiting for you</div>
       <div class="agent-line"><img id="active-icon-img" class="sidebar-avatar" src="/assets/images/orchestrator-agent.png" alt=""><img id="active-icon-img-2" class="sidebar-avatar" style="display:none" alt=""><span id="active-name">orchestrator</span></div>
       <div class="message" id="active-message">Waiting for the loop to start…</div>
@@ -1230,6 +1230,11 @@
       <legend>After each task's plan is drafted</legend>
       <label class="live-gates-radio-option"><input type="radio" name="liveAutoApprovePlans" value="false"> Stop and approve it before continuing (gated)</label>
       <label class="live-gates-radio-option"><input type="radio" name="liveAutoApprovePlans" value="true"> Let it proceed automatically (ungated)</label>
+    </fieldset>
+    <fieldset>
+      <legend>After a task passes QA and Security</legend>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApproveDone" value="false"> Stop and let me approve it before it's marked done (gated)</label>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApproveDone" value="true"> Mark it done automatically (ungated)</label>
     </fieldset>
     <fieldset>
       <legend>Merging a finished task branch into the base branch</legend>
@@ -1600,7 +1605,7 @@ soundToggleBtn.addEventListener("click", () => {
 renderSoundButton();
 
 // Ported from Electron's "⚙️ Edit Setup" panel — reads/writes the same
-// three orchestrator.config.json fields via /live-gates.json and /live-gates
+// four orchestrator.config.json fields via /live-gates.json and /live-gates
 // (see startDashboardServer() in task-builder.js) instead of IPC.
 const liveGatesOverlay = document.getElementById("live-gates-overlay");
 const liveGatesError = document.getElementById("live-gates-error");
@@ -1674,6 +1679,7 @@ document.getElementById("live-gates-save-btn").addEventListener("click", async (
   try {
     const gates = {
       autoApprovePlans: document.querySelector('input[name="liveAutoApprovePlans"]:checked')?.value === "true",
+      autoApproveDone: document.querySelector('input[name="liveAutoApproveDone"]:checked')?.value === "true",
       autoMergeTasks: document.querySelector('input[name="liveAutoMergeTasks"]:checked')?.value === "true",
       createBranchPerTask: document.querySelector('input[name="liveCreateBranchPerTask"]:checked')?.value === "true",
     };
@@ -1875,11 +1881,12 @@ document.getElementById("view-tasks-btn").addEventListener("click", async () => 
   try {
     const { items, reportPaths } = await fetch("/tasks-overview.json", { cache: "no-store" }).then((r) => r.json());
     if (!items.length) {
-      viewTasksBodyEl.innerHTML = `<div style="font-size:13px;color:var(--dim);">No tasks found in the backlog.</div>`;
+      viewTasksBodyEl.innerHTML = `<div style="font-size:13px;color:var(--dim);">No tasks found.</div>`;
       return;
     }
     viewTasksBodyEl.innerHTML = items.map((item) => {
-      const slug = slugifyTaskTitle(item.title);
+      // Linear items carry their own slug (issue key + title); backlog lines don't.
+      const slug = item.slug || slugifyTaskTitle(item.title);
       const matches = reportsForTaskSlug(reportPaths, slug);
       const sortedMatches = [...matches].sort().reverse();
       const reportsHtml = matches.length
@@ -1892,7 +1899,12 @@ document.getElementById("view-tasks-btn").addEventListener("click", async () => 
           }).join("") +
           `</select></div>`
         : "";
-      return `<div class="view-task-row${item.done ? " done" : ""}"><span class="view-task-check">${item.done ? "✅" : "⬜"}</span><span class="view-task-text">${item.title}${reportsHtml}</span></div>`;
+      const title = escapeXml(item.title);
+      const issue = item.identifier
+        ? `<a href="${escapeXml(item.issueUrl)}" target="_blank" rel="noopener">${escapeXml(item.identifier)}</a> · `
+        : "";
+      const state = item.stateName ? ` <span style="color:var(--dim)">(${escapeXml(item.stateName)})</span>` : "";
+      return `<div class="view-task-row${item.done ? " done" : ""}"><span class="view-task-check">${item.done ? "✅" : "⬜"}</span><span class="view-task-text">${issue}${title}${state}${reportsHtml}</span></div>`;
     }).join("");
     viewTasksBodyEl.querySelectorAll(".view-task-report-select").forEach((select) => {
       select.addEventListener("change", () => {
@@ -3694,6 +3706,13 @@ async function poll() {
       : "";
     document.getElementById("status-progress").textContent = progressText;
     document.getElementById("status-task-name").textContent = data.task || "";
+    // The running task's Linear issue, when Linear is the tracker.
+    const taskLinkEl = document.getElementById("status-task-link");
+    taskLinkEl.hidden = !data.taskLink;
+    if (data.taskLink) {
+      taskLinkEl.textContent = data.taskLink.identifier;
+      taskLinkEl.href = data.taskLink.url;
+    }
 
     // Session-limit reset time — a stable banner (not the volatile `message`
     // line, which the very next routine output line overwrites) that stays

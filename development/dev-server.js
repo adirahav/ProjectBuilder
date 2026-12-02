@@ -27,6 +27,17 @@ import { dirname, join, relative, resolve as resolvePath } from "path"
 import { fileURLToPath } from "url"
 import { designSourceFileCount, importDesignSource } from "./design-import.js"
 import { checkFigmaToken } from "./figma-cache.js"
+import { LINEAR_ENV_PATH, STATE_ROLES, createLinearClient, readLinearKeys } from "./linear-client.js"
+import {
+  CREATABLE_STATES,
+  MEMBER_ROLE_LABELS,
+  SETUP_REQUIRED_STATE_ROLES,
+  STATE_ROLE_LABELS,
+  applyLinearSetup,
+  checkLinearKey,
+  loadTeamDetails,
+  memberRoles,
+} from "./linear-setup.js"
 
 // __dirname_ is this package's own development/ folder (engine files: UI,
 // prompt, task-builder.js, dashboard assets); __projectRoot is the project
@@ -199,7 +210,18 @@ function saveWizardSecrets({ mongoUri, figmaToken } = {}) {
   if (figmaToken) writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${figmaToken}\n`, "utf-8")
 }
 
-function submitConfig(config) {
+async function submitConfig(config) {
+  // Linear first: it can fail (key revoked, a status deleted meanwhile), and
+  // nothing else should be saved for a submit that's about to be refused.
+  // Creates the project/statuses the human asked for and stores only ids.
+  if (config.issueTracker === "Linear") {
+    config.linear = await applyLinearSetup(createLinearClient(readLinearKeys().owner), config.linearChoice || {}, {
+      projectName: config.projectName,
+      designerAgent: config.designSource === "Designer agent",
+    })
+  }
+  delete config.linearChoice
+  delete config.linearTeamId // the old free-text field — superseded by config.linear
   const alreadySaved = savedSecrets()
   if (config.mongoUri) writeMongoUri(config.mongoUri)
   // The connection string (password included) lives ONLY in
@@ -215,7 +237,7 @@ function submitConfig(config) {
   // never the config — task-builder.js hands it to the Figma MCP server.
   if (config.figmaToken) writeFileSync(FIGMA_ENV_PATH, `FIGMA_API_KEY=${config.figmaToken}\n`, "utf-8")
   delete config.figmaToken
-  // No native-navigation-layer/designer/team-members.json cleanup here —
+  // No native-navigation-layer/designer cleanup here —
   // none of these are copied to root up front anymore, so there's nothing
   // to remove; NEW-PROJECT-SETUP-PROMPT.md's Part 2 simply never writes a
   // conditionally-skipped file to its root path in the first place.
@@ -368,9 +390,22 @@ let chatBusy = false
 // straight to the dashboard and task-builder.js crashed on a missing
 // docs/PRD.md. Complete = the config, plus Part 1 confirmed and every file
 // approved in .setup-progress.md, plus the files task-builder.js can't run without.
+// With Linear, task-builder.js moves the backlog's tasks into Linear on its
+// first run and deletes the file — its absence then means "imported", not
+// "setup unfinished".
+function tasksLiveInLinear() {
+  try {
+    const config = JSON.parse(readFileSync("orchestrator.config.json", "utf-8"))
+    return Boolean(config.linear) && config.linearEnabled !== false
+  } catch {
+    return false
+  }
+}
+
 function setupIsComplete() {
   if (!existsSync("orchestrator.config.json")) return false
-  if (!["docs/PRD.md", ".plan/000-backlog.md", ".setup-progress.md"].every((p) => existsSync(p))) return false
+  const required = ["docs/PRD.md", ".setup-progress.md", ...(tasksLiveInLinear() ? [] : [".plan/000-backlog.md"])]
+  if (!required.every((p) => existsSync(p))) return false
   const progress = readFileSync(".setup-progress.md", "utf-8")
   if (!/^## Part 1 answers \(confirmed/m.test(progress)) return false
   const files = progress.split(/^## Files\s*$/m)[1]
@@ -934,7 +969,11 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "POST" && url.pathname === "/api/wizard/submit") {
     const config = await readBody(req)
-    submitConfig(config)
+    try {
+      await submitConfig(config)
+    } catch (e) {
+      return sendJson(res, 200, { error: e.message })
+    }
     // Deliberately NOT deleting the draft here — going back to Step 1 from
     // Models/Chat then refreshing needs it to still be there to restore
     // from (confirmed live: deleting it on submit meant a refresh right
@@ -1005,6 +1044,43 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "GET" && url.pathname === "/api/wizard/design-status") {
     return sendJson(res, 200, { files: designSourceFileCount() })
+  }
+
+  // Linear: the key is read from the project's own .env.linear (the human
+  // puts it there — the browser never sees or sends it), then the wizard
+  // picks team → project → statuses → users from what Linear returns.
+  if (req.method === "GET" && url.pathname === "/api/linear/status") {
+    return sendJson(res, 200, { ...(await checkLinearKey()), envPath: LINEAR_ENV_PATH, projectRoot: __projectRoot })
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/linear/teams") {
+    try {
+      return sendJson(res, 200, { teams: await createLinearClient(readLinearKeys().owner).teams() })
+    } catch (e) {
+      return sendJson(res, 200, { error: e.message, kind: e.kind })
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/linear/team") {
+    try {
+      const client = createLinearClient(readLinearKeys().owner)
+      const viewer = await client.viewer()
+      const details = await loadTeamDetails(client, url.searchParams.get("id"), {
+        viewerId: viewer.id,
+        designerAgent: url.searchParams.get("designer") === "1",
+      })
+      return sendJson(res, 200, {
+        ...details,
+        stateRoles: STATE_ROLES,
+        requiredStateRoles: SETUP_REQUIRED_STATE_ROLES,
+        stateRoleLabels: STATE_ROLE_LABELS,
+        creatableStates: CREATABLE_STATES,
+        memberRoles: memberRoles({ designerAgent: url.searchParams.get("designer") === "1" }),
+        memberRoleLabels: MEMBER_ROLE_LABELS,
+      })
+    } catch (e) {
+      return sendJson(res, 200, { error: e.message, kind: e.kind })
+    }
   }
 
   if (req.method === "GET" && url.pathname === "/api/models/init") {

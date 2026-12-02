@@ -343,6 +343,11 @@
           <label class="radio-option"><input type="radio" name="buildApprovalMode" value="gated" checked> Stop and let me approve the plan first (gated)</label>
           <label class="radio-option"><input type="radio" name="buildApprovalMode" value="ungated"> Let it proceed automatically without waiting for me (ungated)</label>
         </fieldset>
+        <fieldset>
+          <legend>And when a task's agents finish and it passes QA and Security, do you want to…</legend>
+          <label class="radio-option"><input type="radio" name="doneApprovalMode" value="gated" checked> Stop and let me approve it before it's marked done (gated)</label>
+          <label class="radio-option"><input type="radio" name="doneApprovalMode" value="ungated"> Mark it done automatically (ungated)</label>
+        </fieldset>
         <div class="config-note">A separate decision from the question above — this one is about ongoing feature development after setup is finished, not the planning documents. You might want every planning document reviewed but routine feature work to fly through unattended, or the reverse.</div>
         <div class="config-question-nav"><button type="button" class="config-next-btn">Next →</button></div>
       </div>
@@ -567,7 +572,10 @@ function validateStep(step) {
   }
   if (step === 7) {
     const tracker = form.issueTracker.value
-    if (tracker === "Linear" && !document.getElementById("cfg-linearTeamId")?.value.trim()) return "Linear Team ID can't be blank."
+    if (tracker === "Linear") {
+      const linearProblem = validateLinear()
+      if (linearProblem) return linearProblem
+    }
     if (tracker === "Jira" && !document.getElementById("cfg-jiraProjectKey")?.value.trim()) return "Jira project key can't be blank."
     if (tracker === "GitHub Issues" && !document.getElementById("cfg-githubRepo")?.value.trim()) return "GitHub repo can't be blank."
   }
@@ -703,10 +711,191 @@ async function uploadDesignZip(file) {
   }
 }
 
+// ─── Linear ─────────────────────────────────────────────────────────────
+// The key never passes through the browser: the human saves it in the
+// project's .env.linear, the server reads it there. Everything else is
+// picked from what Linear itself returns — team, project, which board
+// status means what, and which Linear user each agent works as.
+const linear = {
+  status: null, // /api/linear/status — { ok, viewer } or { ok: false, message, steps }
+  teams: [],
+  details: null, // /api/linear/team for linear.choice.teamId
+  detailsFor: null,
+  choice: { teamId: "", projectId: "", newProjectName: "", states: {}, members: {} },
+}
+const LINEAR_CREATE = "__create__"
+const LINEAR_NEW_PROJECT = "__new__"
+
+function linearDesignerAgent() {
+  return form.designSource.value === "Designer agent"
+}
+
+function renderLinearFollowup(box) {
+  box.innerHTML = `<div class="config-note">The agents take tasks from your Linear board. They need an API key, and <b>the key goes in a file in your project — never paste it here or in the chat</b>:
+      <ol style="margin:4px 0 0 18px;padding:0">
+        <li>In Linear: <b>Settings → Security &amp; access → Personal API keys → New key</b>. Permissions: Read and Write; team access: the team the tasks will live in.</li>
+        <li>In your project folder${linear.status?.projectRoot ? ` (<code>${escapeHtml(linear.status.projectRoot)}</code>)` : ""}, create a file named <code>.env.linear</code> with one line:<br><code>LINEAR_API_KEY=lin_api_...</code><br>It's gitignored, so it's never committed.</li>
+        <li>Optional: an agent's own key (made while logged in as that agent's Linear user) makes its updates appear under its name — one more line each, e.g. <code>LINEAR_API_KEY_FRONTEND=lin_api_...</code></li>
+        <li>Then press <b>Check the key</b>.</li>
+      </ol></div>
+    <button type="button" class="config-secondary-btn" id="cfg-linearCheck">Check the key</button>
+    <div id="cfg-linearStatus" class="config-note" style="margin-top:8px"></div>
+    <div id="cfg-linearPickers"></div>`
+  document.getElementById("cfg-linearCheck").addEventListener("click", checkLinearKey)
+  checkLinearKey()
+}
+
+async function checkLinearKey() {
+  const status = document.getElementById("cfg-linearStatus")
+  if (!status) return
+  status.textContent = "Checking the key…"
+  linear.status = await fetch("/api/linear/status").then((r) => r.json()).catch(() => ({ ok: false, message: "Network error — try again." }))
+  if (!document.getElementById("cfg-linearStatus")) return // tracker changed meanwhile
+  // Only when the server couldn't add the key file to .gitignore itself.
+  const ignoreWarning = linear.status.gitignoreWarning ? `\n⚠ ${linear.status.gitignoreWarning}` : ""
+  status.style.whiteSpace = "pre-line"
+  if (!linear.status.ok) {
+    status.textContent = `✕ ${linear.status.message}${ignoreWarning}`
+    document.getElementById("cfg-linearPickers").innerHTML = ""
+    return refreshContinueState()
+  }
+  status.textContent = `✓ Connected to Linear as ${linear.status.viewer.name}.${ignoreWarning}`
+  const data = await fetch("/api/linear/teams").then((r) => r.json()).catch(() => ({ error: "Network error — try again." }))
+  if (data.error) {
+    status.textContent = `✕ ${data.error}`
+    return refreshContinueState()
+  }
+  linear.teams = data.teams
+  if (!linear.teams.some((t) => t.id === linear.choice.teamId)) linear.choice.teamId = linear.teams.length === 1 ? linear.teams[0].id : ""
+  await loadLinearTeam()
+}
+
+async function loadLinearTeam() {
+  const pickers = document.getElementById("cfg-linearPickers")
+  if (!pickers) return
+  const designer = linearDesignerAgent() ? "1" : "0"
+  const key = `${linear.choice.teamId}|${designer}`
+  if (linear.choice.teamId && linear.detailsFor !== key) {
+    pickers.innerHTML = `<div class="config-note">Loading the team's projects, statuses and members…</div>`
+    const details = await fetch(`/api/linear/team?id=${encodeURIComponent(linear.choice.teamId)}&designer=${designer}`).then((r) => r.json()).catch(() => ({ error: "Network error — try again." }))
+    if (details.error) {
+      pickers.innerHTML = `<div class="config-note">✕ ${escapeHtml(details.error)}</div>`
+      return refreshContinueState()
+    }
+    linear.details = details
+    linear.detailsFor = key
+    // Restored choices that still exist win; anything else takes Linear's guess.
+    const stateIds = new Set(details.states.map((s) => s.id))
+    for (const role of details.stateRoles) {
+      const kept = linear.choice.states[role]
+      if (!(kept && (stateIds.has(kept) || (kept === LINEAR_CREATE && details.creatableStates[role])))) linear.choice.states[role] = details.proposal.mapping[role] || ""
+    }
+    const memberIds = new Set(details.members.map((m) => m.id))
+    for (const role of details.memberRoles) {
+      if (!memberIds.has(linear.choice.members[role])) linear.choice.members[role] = details.memberGuess[role] || ""
+    }
+    if (linear.choice.projectId !== LINEAR_NEW_PROJECT && !details.projects.some((p) => p.id === linear.choice.projectId)) {
+      const projectName = document.getElementById("cfg-projectName").value.trim().toLowerCase()
+      linear.choice.projectId = details.projects.find((p) => p.name.toLowerCase() === projectName)?.id || ""
+    }
+  }
+  renderLinearPickers()
+}
+
+function linearSelect(id, options, selected, placeholder) {
+  return `<select id="${id}" class="text-input">${placeholder ? `<option value="">${escapeHtml(placeholder)}</option>` : ""}${options
+    .map((o) => `<option value="${escapeHtml(o.value)}"${o.value === selected ? " selected" : ""}>${escapeHtml(o.label)}</option>`)
+    .join("")}</select>`
+}
+
+function renderLinearPickers() {
+  const pickers = document.getElementById("cfg-linearPickers")
+  if (!pickers) return
+  const teamSelect = linearSelect("cfg-linearTeam", linear.teams.map((t) => ({ value: t.id, label: `${t.name} [${t.key}]` })), linear.choice.teamId, "Choose a team…")
+  const d = linear.choice.teamId && linear.detailsFor?.startsWith(`${linear.choice.teamId}|`) ? linear.details : null
+  let html = `<label style="margin-top:12px">Linear team</label>${teamSelect}`
+  if (d) {
+    const projectName = document.getElementById("cfg-projectName").value.trim()
+    const projectOptions = [
+      ...d.projects.map((p) => ({ value: p.id, label: p.name })),
+      { value: LINEAR_NEW_PROJECT, label: `+ Create a new project named "${projectName || "…"}"` },
+    ]
+    html += `<label style="margin-top:12px">Linear project</label>${linearSelect("cfg-linearProject", projectOptions, linear.choice.projectId, "Choose a project…")}
+      <div class="config-note" style="margin-top:6px">Agents only take tasks from this project, and every task they create goes into it.</div>`
+
+    const confirm = new Set(d.proposal.confirm)
+    html += `<label style="margin-top:12px">Board statuses</label>
+      <div class="config-note" style="margin-top:0">Which status on your board means each stage. Agents take tasks only from <b>Ready for agents</b> — moving a task there is your green light.</div>`
+    for (const role of d.stateRoles) {
+      const options = d.states.map((s) => ({ value: s.id, label: `${s.name} (${s.type})` }))
+      if (d.creatableStates[role]) options.push({ value: LINEAR_CREATE, label: `+ Create "${d.creatableStates[role].name}"` })
+      const required = d.requiredStateRoles.includes(role)
+      const flag = confirm.has(role) && linear.choice.states[role] === d.proposal.mapping[role] ? " ← check this one" : ""
+      html += `<label style="margin-top:8px">${escapeHtml(d.stateRoleLabels[role])}${flag}</label>${linearSelect(`cfg-linearState-${role}`, options, linear.choice.states[role], required ? "Choose…" : "None")}`
+    }
+
+    const memberOptions = d.members.map((m) => ({ value: m.id, label: `${m.displayName || m.name}${m.email ? ` <${m.email}>` : ""}` }))
+    html += `<label style="margin-top:12px">Linear users</label>
+      <div class="config-note" style="margin-top:0">Which Linear user each one works as — a task is assigned to whoever is working on it right now.</div>`
+    for (const role of d.memberRoles) {
+      html += `<label style="margin-top:8px">${escapeHtml(d.memberRoleLabels[role])}</label>${linearSelect(`cfg-linearMember-${role}`, memberOptions, linear.choice.members[role], "Choose…")}`
+    }
+    html += `<div class="config-note" style="margin-top:10px">Tip: turn on auto-archive for completed issues (Linear → team settings → Workflow), so finished tasks don't count against the free plan's issue limit.</div>`
+  }
+  pickers.innerHTML = html
+
+  document.getElementById("cfg-linearTeam").addEventListener("change", (e) => {
+    linear.choice.teamId = e.target.value
+    linear.detailsFor = null
+    loadLinearTeam()
+  })
+  if (d) {
+    document.getElementById("cfg-linearProject").addEventListener("change", (e) => {
+      linear.choice.projectId = e.target.value
+      linear.choice.newProjectName = e.target.value === LINEAR_NEW_PROJECT ? document.getElementById("cfg-projectName").value.trim() : ""
+    })
+    for (const role of d.stateRoles) {
+      document.getElementById(`cfg-linearState-${role}`).addEventListener("change", (e) => {
+        linear.choice.states[role] = e.target.value
+        renderLinearPickers() // drops the "check this one" mark once it's been looked at
+      })
+    }
+    for (const role of d.memberRoles) {
+      document.getElementById(`cfg-linearMember-${role}`).addEventListener("change", (e) => (linear.choice.members[role] = e.target.value))
+    }
+  }
+  refreshContinueState()
+}
+
+// Same rules as linear-setup.js's validateLinearChoice — the server checks
+// again on submit, this only keeps Next/Continue honest.
+function validateLinear() {
+  if (!linear.status) return "Checking the Linear key…"
+  if (!linear.status.ok) return `Linear: ${linear.status.message}`
+  const d = linear.details
+  if (!linear.choice.teamId) return "Choose the Linear team."
+  if (!d || !linear.detailsFor?.startsWith(`${linear.choice.teamId}|`)) return "Loading the Linear team…"
+  if (!linear.choice.projectId) return "Choose the Linear project (or create a new one)."
+  for (const role of d.requiredStateRoles) {
+    if (!linear.choice.states[role]) return `Choose the Linear status for "${d.stateRoleLabels[role].split(" — ")[0]}".`
+  }
+  const seen = new Map()
+  for (const role of d.requiredStateRoles) {
+    const id = linear.choice.states[role]
+    if (id === LINEAR_CREATE) continue
+    if (seen.has(id)) return `"${d.stateRoleLabels[seen.get(id)].split(" — ")[0]}" and "${d.stateRoleLabels[role].split(" — ")[0]}" can't be the same status.`
+    seen.set(id, role)
+  }
+  for (const role of d.memberRoles) {
+    if (!linear.choice.members[role]) return `Choose the Linear user for: ${d.memberRoleLabels[role].split(" — ")[0]}.`
+  }
+  return null
+}
+
 function renderIssueFollowup() {
   const tracker = form.issueTracker.value
   const box = document.getElementById("issue-tracker-followup")
-  if (tracker === "Linear") box.innerHTML = `<label>Linear Team ID</label><input type="text" id="cfg-linearTeamId" class="text-input">`
+  if (tracker === "Linear") renderLinearFollowup(box)
   else if (tracker === "Jira") box.innerHTML = `<label>Jira project key</label><input type="text" id="cfg-jiraProjectKey" class="text-input">`
   else if (tracker === "GitHub Issues") box.innerHTML = `<label>GitHub repo (owner/repo)</label><input type="text" id="cfg-githubRepo" class="text-input">`
   else box.innerHTML = ""
@@ -846,7 +1035,8 @@ async function initWizard() {
 function collectDraftFields() {
   const fields = {}
   for (const [k, v] of new FormData(form).entries()) fields[k] = v
-  ;["cfg-projectName", "cfg-figmaUrl", "cfg-linearTeamId", "cfg-jiraProjectKey", "cfg-githubRepo"].forEach((id) => {
+  fields["linear-choice"] = JSON.stringify(linear.choice)
+  ;["cfg-projectName", "cfg-figmaUrl", "cfg-jiraProjectKey", "cfg-githubRepo"].forEach((id) => {
     const el = document.getElementById(id)
     if (el) fields[id] = el.value
   })
@@ -859,7 +1049,11 @@ function collectDraftFields() {
 
 function applyDraftFields(fields) {
   for (const [name, value] of Object.entries(fields)) {
-    if (name.startsWith("cfg-")) {
+    if (name === "linear-choice") {
+      try {
+        linear.choice = { ...linear.choice, ...JSON.parse(value) }
+      } catch {}
+    } else if (name.startsWith("cfg-")) {
       const el = document.getElementById(name)
       if (!el) continue
       if (el.type === "checkbox") el.checked = value === true || value === "true"
@@ -901,7 +1095,11 @@ document.querySelectorAll(".config-next-btn").forEach((btn) => {
     saveDraft(nextStep)
   })
 })
-document.querySelectorAll('input[name="designSource"]').forEach((el) => el.addEventListener("change", renderDesignFollowup))
+document.querySelectorAll('input[name="designSource"]').forEach((el) => el.addEventListener("change", () => {
+  renderDesignFollowup()
+  // A Designer agent adds a Linear user to choose.
+  if (form.issueTracker.value === "Linear" && linear.status?.ok) loadLinearTeam()
+}))
 document.querySelectorAll('input[name="issueTracker"]').forEach((el) => el.addEventListener("change", renderIssueFollowup))
 document.querySelectorAll('input[name="mongoChoice"]').forEach((el) => el.addEventListener("change", renderMongoFollowup))
 document.querySelectorAll('input[name="hasExternalApis"]').forEach((el) => el.addEventListener("change", renderExternalApisFollowup))
@@ -946,6 +1144,7 @@ function buildConfigFromForm() {
   const config = {
     approvalMode: form.approvalMode.value,
     buildApprovalMode: form.buildApprovalMode.value,
+    doneApprovalMode: form.doneApprovalMode.value,
     projectName: document.getElementById("cfg-projectName").value.trim(),
     direction: form.direction.value,
     platforms,
@@ -964,7 +1163,7 @@ function buildConfigFromForm() {
   }
   if (designSource === "Designer agent") config.autoApproveDesign = !document.getElementById("cfg-autoApproveDesign")?.checked
 
-  if (issueTracker === "Linear") config.linearTeamId = document.getElementById("cfg-linearTeamId")?.value.trim()
+  if (issueTracker === "Linear") config.linearChoice = linear.choice // dev-server.js creates what it asks for and stores config.linear
   if (issueTracker === "Jira") config.jiraProjectKey = document.getElementById("cfg-jiraProjectKey")?.value.trim()
   if (issueTracker === "GitHub Issues") config.githubRepo = document.getElementById("cfg-githubRepo")?.value.trim()
 
@@ -995,7 +1194,12 @@ form.addEventListener("submit", async (e) => {
   const config = buildConfigFromForm()
   saveDraft(TOTAL_CONFIG_QUESTIONS) // question 11 itself never triggers a "Next" save — make sure it's captured too
   try {
-    await fetch("/api/wizard/submit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(config) })
+    const result = await fetch("/api/wizard/submit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(config) }).then((r) => r.json())
+    if (result.error) {
+      errorBox.textContent = result.error
+      btn.disabled = false
+      return
+    }
     lastSubmittedConfig = config
     switchStep("models")
     initModelsStep(config.expectedLlmProvider)

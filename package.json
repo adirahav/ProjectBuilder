@@ -18,6 +18,8 @@
     "dev": "node development/dev-server.js",
     "reset": "node development/reset-test-run.js",
     "kill-ports": "node development/kill-ports.js",
-    "test-package": "node development/test-package.js"
+    "test-package": "node development/test-package.js",
+    "test": "node --test \"development/tests/*.test.js\"",
+    "linear-check": "node development/linear-check.js"
   }
 }

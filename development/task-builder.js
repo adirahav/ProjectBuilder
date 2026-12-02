@@ -12,13 +12,13 @@
  * visual system and key mockups the Frontend Agent then builds screens
  * against; `"FIGMA"` (via MCP) / `"DESIGN_FILES"` (an uploaded export in
  * design-source/) point at an existing design instead; `"NONE"` means the Frontend Agent designs the UI itself per
- * `.rule/style-rules.md`. Issue tracking (Linear) is optional per
- * orchestrator.config.json's `linearEnabled` — when off, task approval
- * happens entirely through local plan files and terminal/chat approval
- * gates.
+ * `.rule/style-rules.md`. Tasks come from Linear when orchestrator.config.json
+ * has a `linear` block (see "Task tracker" below: agents take only issues
+ * in the Ready status, and the issue moves and is reassigned as the task
+ * goes), otherwise from the .plan/000-backlog.md checklist.
  *
- * Loop per backlog item:
- *   1) Pick next task from .plan/000-backlog.md
+ * Loop per task:
+ *   1) Pick the next task (Linear's Ready status, or the next unchecked backlog line)
  *   2) Generate plan in .plan/NNN-YYYY-MM-DD-topic.md and request approval
  *   3) Launch the Frontend agent (builds UI per .rule/style-rules.md, defines API contract(s))
  *      through whichever LLM CLI this project is pinned to (Claude Code or Cursor `agent`)
@@ -41,6 +41,9 @@ import { createSocket } from "dgram"
 import { createRequire } from "module"
 import { createInterface } from "readline"
 import { fileURLToPath, pathToFileURL } from "url"
+import { LINEAR_ENV_PATH, LINEAR_TOKEN_STEPS, readLinearKeys } from "./linear-client.js"
+import { ensureKeyFileIgnored } from "./linear-setup.js"
+import { createLinearTracker, parseBacklogLine } from "./linear-tracker.js"
 import { FIGMA_CACHE_DIR, figmaCacheHasSvgAssets, figmaCacheUsable, figmaNodeCached, figmaNodeIdsFromUrl, readFigmaManifest, recordFigmaBuild, syncFigmaCache } from "./figma-cache.js"
 
 // PACKAGE_DIR holds this package's own engine files (dashboard, launcher,
@@ -225,6 +228,20 @@ function getAutoApprovePlans() {
     return /^(1|true|yes)$/i.test(process.env.AUTO_APPROVE_PLANS || getArg("--auto-approve-plans"))
   }
   return Boolean(loadOrchestratorConfig().autoApprovePlans)
+}
+
+// The feature-done gate (after QA + Security): when true, a finished task is
+// marked complete without waiting for APPROVED. Separate from
+// autoApprovePlans on purpose — it used to ride on that flag, so turning off
+// plan reviews silently turned off the final sign-off too. A config written
+// before this flag existed has no autoApproveDone key; it keeps following
+// autoApprovePlans so existing projects behave exactly as before.
+function getAutoApproveDone() {
+  if (process.env.AUTO_APPROVE_DONE != null || getArg("--auto-approve-done")) {
+    return /^(1|true|yes)$/i.test(process.env.AUTO_APPROVE_DONE || getArg("--auto-approve-done"))
+  }
+  const config = loadOrchestratorConfig()
+  return config.autoApproveDone != null ? Boolean(config.autoApproveDone) : getAutoApprovePlans()
 }
 
 // Separate from AUTO_APPROVE_PLANS on purpose — merging into the base branch
@@ -1235,6 +1252,7 @@ let parallelActiveKeys = null
 let eventSeq = 0
 let currentTaskTitle = ""
 let currentTaskProgress = null // { current, total } — set alongside currentTaskTitle, see getBacklogProgress()
+let currentTaskLink = null // { identifier, url } of the running task's Linear issue, for the dashboard
 
 function readStatus() {
   try {
@@ -1298,6 +1316,7 @@ function emitEvent(eventType, agentKey, message, keys) {
   status.keys = resolvedKeys
   status.task = currentTaskTitle
   status.taskProgress = currentTaskProgress
+  status.taskLink = currentTaskLink
   status.updatedAt = new Date().toISOString()
   status.lastEvent = {
     seq: eventSeq,
@@ -1330,6 +1349,7 @@ function writeAgentStatus(agentKey, message) {
   status.keys = parallelActiveKeys && parallelActiveKeys.includes(agentKey) ? parallelActiveKeys : (agentKey ? [agentKey] : status.keys || [])
   status.task = currentTaskTitle
   status.taskProgress = currentTaskProgress
+  status.taskLink = currentTaskLink
   status.updatedAt = new Date().toISOString()
   writeStatus(status)
 }
@@ -2511,19 +2531,16 @@ function startDashboardServer() {
     // the dashboard can match each task to its own reports by slug (see
     // agent-dashboard.html's reportsForTaskSlug()) without a second round trip.
     if (req.url === "/tasks-overview.json") {
-      const backlogPath = ".plan/000-backlog.md"
-      const items = []
-      if (existsSync(backlogPath)) {
-        for (const rawLine of readFileSync(backlogPath, "utf-8").split("\n")) {
-          const match = rawLine.trim().match(/^-\s*\[( |x|X)\]\s*(.+)$/)
-          if (!match) continue
-          items.push({ done: match[1].toLowerCase() === "x", title: match[2].split("|")[0].trim() })
-        }
-      }
       const reportsDir = "docs/agent-reports"
       const reportPaths = existsSync(reportsDir) ? readdirSync(reportsDir).filter((f) => f.endsWith(".md")).map((f) => `${reportsDir}/${f}`) : []
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
-      res.end(JSON.stringify({ items, reportPaths }))
+      // Linear: every issue in the project (key, link, status); otherwise the backlog file's lines.
+      Promise.resolve(tracker ? tracker.overview() : fileTracker.overview())
+        .then((items) => items.filter((t) => !t.canceled).map(({ scope, ...item }) => item))
+        .catch((e) => [{ done: false, title: `Couldn't load the tasks from Linear: ${e.message}` }])
+        .then((items) => {
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+          res.end(JSON.stringify({ items, reportPaths }))
+        })
       return
     }
 
@@ -2611,7 +2628,7 @@ function startDashboardServer() {
     }
 
     // Ported from Electron's "⚙️ Edit Setup" panel (read-live-gates/
-    // write-live-gates in the old main.js) — the only three
+    // write-live-gates in the old main.js) — the only four
     // orchestrator.config.json fields that still mean anything once
     // task-builder.js is already running (see getAutoApprovePlans()/
     // getAutoMergeTasks()/getCreateBranchPerTask() above, which re-read the
@@ -2622,6 +2639,7 @@ function startDashboardServer() {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
       res.end(JSON.stringify({
         autoApprovePlans: Boolean(parsed.autoApprovePlans),
+        autoApproveDone: parsed.autoApproveDone != null ? Boolean(parsed.autoApproveDone) : Boolean(parsed.autoApprovePlans),
         autoMergeTasks: Boolean(parsed.autoMergeTasks),
         createBranchPerTask: parsed.createBranchPerTask !== false,
       }))
@@ -2645,11 +2663,12 @@ function startDashboardServer() {
           const updated = {
             ...existing,
             autoApprovePlans: Boolean(gates.autoApprovePlans),
+            autoApproveDone: Boolean(gates.autoApproveDone),
             autoMergeTasks: Boolean(gates.autoMergeTasks),
             createBranchPerTask: Boolean(gates.createBranchPerTask),
           }
           writeFileSync(ORCHESTRATOR_CONFIG_PATH, JSON.stringify(updated, null, 2) + "\n", "utf-8")
-          log(`Live build settings updated from dashboard: autoApprovePlans=${updated.autoApprovePlans}, autoMergeTasks=${updated.autoMergeTasks}, createBranchPerTask=${updated.createBranchPerTask}`)
+          log(`Live build settings updated from dashboard: autoApprovePlans=${updated.autoApprovePlans}, autoApproveDone=${updated.autoApproveDone}, autoMergeTasks=${updated.autoMergeTasks}, createBranchPerTask=${updated.createBranchPerTask}`)
           res.writeHead(200, { "Content-Type": "application/json" })
           res.end(JSON.stringify({ ok: true }))
         } catch (e) {
@@ -3929,8 +3948,7 @@ async function automatedSecurityChecks() {
 // Runs the audit when it's due. Returns true if it added a fix task to the backlog.
 async function runSecurityAuditIfNeeded() {
   if (!existsSync("agents/security/CLAUDE.md")) return false
-  const doneCount = (readFileSync(BACKLOG_FILE, "utf-8").match(/^\s*-\s*\[[xX]\]/gm) || []).length
-  const codeVersion = repoHasCommits() ? git(["rev-parse", "HEAD"]).stdout.trim() : `backlog-done:${doneCount}`
+  const codeVersion = repoHasCommits() ? git(["rev-parse", "HEAD"]).stdout.trim() : `backlog-done:${await tracker.doneCount()}`
   let state = {}
   try { state = JSON.parse(readFileSync(SECURITY_AUDIT_STATE, "utf-8")) } catch {}
   if (state.auditedVersion === codeVersion) return false // nothing changed since the last audit
@@ -3999,12 +4017,11 @@ async function runSecurityAuditIfNeeded() {
     return false
   }
   const scope = [...(existsSync(join("frontend", "package.json")) ? ["frontend"] : []), ...BACKEND_SERVICE_KEYS, "qa", "security"]
-  const text = readFileSync(BACKLOG_FILE, "utf-8")
-  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] Security audit fixes ${date.slice(0, 10)} — fix every finding in ${reportPath} | scope: ${scope.join(",")}\n`)
   writeFileSync(SECURITY_AUDIT_STATE, JSON.stringify({ auditedVersion: codeVersion, fixRounds: fixRounds + 1 }, null, 2))
-  appendChatLog({ ts, from: "orchestrator", text: `🛡 Security audit of the whole codebase: ${summary}. Added a backlog task to fix them — it runs now, through the normal plan → agents → QA → security cycle, and the audit runs again afterwards. Report: ${resolve(reportPath)}`, status: "addressed" })
-  log(`Security audit: ${summary} — added a fix task to the backlog.`)
-  return true
+  return queueGeneratedTask(
+    { title: `Security audit fixes ${date.slice(0, 10)}`, body: `fix every finding in ${reportPath}`, scope: scope.join(",") },
+    `🛡 Security audit of the whole codebase: ${summary} (report: ${resolve(reportPath)}). Fixing them goes through the normal plan → agents → QA → security cycle, and the audit runs again afterwards.`,
+  )
 }
 
 // ─── Android APK ─────────────────────────────────────────────────────────────
@@ -4946,7 +4963,7 @@ const IOS_BUILD_STATE = `${STATE_DIR}/ios-build.json`
 // fix that doesn't take can't loop forever. Returns true if it added a task.
 const MOBILE_CORS_STATE = `${STATE_DIR}/mobile-cors.json`
 const MOBILE_CORS_TASK_TITLE = "Let the mobile app reach the backend"
-function queueMobileBackendFix() {
+async function queueMobileBackendFix() {
   const problems = [...new Set([...(ANDROID_APK?.backendProblems || []), ...(IOS_APP?.backendProblems || [])])]
   let state = {}
   try { state = JSON.parse(readFileSync(MOBILE_CORS_STATE, "utf-8")) } catch {}
@@ -4955,7 +4972,7 @@ function queueMobileBackendFix() {
     if (state.fixRounds) writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds: 0 }, null, 2))
     return false
   }
-  if (readFileSync(BACKLOG_FILE, "utf-8").split("\n").some((l) => /^\s*-\s*\[ \]/.test(l) && l.includes(MOBILE_CORS_TASK_TITLE))) return false // already queued
+  if (await tracker.hasOpenTask(MOBILE_CORS_TASK_TITLE)) return false // already queued
   const fixRounds = state.fixRounds || 0
   if (fixRounds >= 2) {
     if (!state.toldHuman) {
@@ -4973,12 +4990,11 @@ function queueMobileBackendFix() {
     ...(inBuild ? [`keep the frontend's API base URL as import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:<gateway port>' so the app build can point it at this computer`] : []),
   ]
   const scope = [...(onBackend ? services : []), ...(inBuild ? ["frontend"] : []), "qa", "security"]
-  const text = readFileSync(BACKLOG_FILE, "utf-8")
-  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${MOBILE_CORS_TASK_TITLE} — ${guidance.join("; ")}; found by the build check: ${problems.join(" ").replace(/\|/g, "/")} | scope: ${scope.join(",")}\n`)
   writeFileSync(MOBILE_CORS_STATE, JSON.stringify({ fixRounds: fixRounds + 1 }, null, 2))
-  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The mobile app can't use the backend — added a backlog task to fix it; it runs now, and the apps are rebuilt and re-checked afterwards.`, status: "addressed" })
-  log("The mobile app can't use the backend — added a fix task to the backlog.")
-  return true
+  return queueGeneratedTask(
+    { title: MOBILE_CORS_TASK_TITLE, body: `${guidance.join("; ")}; found by the build check: ${problems.join(" ")}`, scope: scope.join(",") },
+    `🔧 The mobile app can't use the backend — the apps are rebuilt and re-checked after the fix.`,
+  )
 }
 
 // The lines of a failed build step's output that say what broke — Gradle's
@@ -5001,7 +5017,7 @@ function buildErrorExcerpt(output) {
 // Capped like the CORS fix. Returns true if it added a task.
 const ANDROID_FIX_STATE = `${STATE_DIR}/android-build-fix.json`
 const ANDROID_FIX_TASK_TITLE = "Fix the Android APK build"
-function queueAndroidBuildFix() {
+async function queueAndroidBuildFix() {
   let state = {}
   try { state = JSON.parse(readFileSync(ANDROID_FIX_STATE, "utf-8")) } catch {}
   mkdirSync(STATE_DIR, { recursive: true })
@@ -5009,7 +5025,7 @@ function queueAndroidBuildFix() {
     if (ANDROID_APK?.state === "ready" && state.fixRounds) writeFileSync(ANDROID_FIX_STATE, JSON.stringify({ fixRounds: 0 }, null, 2))
     return false
   }
-  if (readFileSync(BACKLOG_FILE, "utf-8").split("\n").some((l) => /^\s*-\s*\[ \]/.test(l) && l.includes(ANDROID_FIX_TASK_TITLE))) return false // already queued
+  if (await tracker.hasOpenTask(ANDROID_FIX_TASK_TITLE)) return false // already queued
   const fixRounds = state.fixRounds || 0
   if (fixRounds >= 2) {
     if (!state.toldHuman) {
@@ -5018,12 +5034,15 @@ function queueAndroidBuildFix() {
     }
     return false
   }
-  const text = readFileSync(BACKLOG_FILE, "utf-8")
-  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}- [ ] ${ANDROID_FIX_TASK_TITLE} — the orchestrator's APK build (npm run build → cap sync android → gradlew assembleDebug assembleRelease) failed; fix the cause in the project's code or Android config without weakening its security settings. Errors: ${ANDROID_APK.fixable.replace(/\|/g, "/")} — full output in ${ANDROID_BUILD_LOG} | scope: frontend,qa,security\n`)
   writeFileSync(ANDROID_FIX_STATE, JSON.stringify({ fixRounds: fixRounds + 1 }, null, 2))
-  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `🔧 The Android APK build failed — added a backlog task to fix it; it runs now, and the APK is rebuilt afterwards.`, status: "addressed" })
-  log("The Android APK build failed — added a fix task to the backlog.")
-  return true
+  return queueGeneratedTask(
+    {
+      title: ANDROID_FIX_TASK_TITLE,
+      body: `the orchestrator's APK build (npm run build → cap sync android → gradlew assembleDebug assembleRelease) failed; fix the cause in the project's code or Android config without weakening its security settings. Errors: ${ANDROID_APK.fixable} — full output in ${ANDROID_BUILD_LOG}`,
+      scope: "frontend,qa,security",
+    },
+    `🔧 The Android APK build failed — the APK is rebuilt after the fix.`,
+  )
 }
 
 // At startup: what the build menus show before this run builds anything —
@@ -5056,7 +5075,10 @@ function restoreBuildStatus() {
 }
 
 async function standByUntilNewTask() {
-  const context = "No tasks are left in the backlog — this is the only work being handled right now. If this is a wholly new capability, adding it to the backlog means it will be built automatically right after this."
+  const context = tracker.kind === "linear"
+    ? "No task is in Linear's Ready status — this is the only work being handled right now. A wholly new capability goes to Linear's Backlog (see the task inbox instructions) and waits for the human to move it to Ready."
+    : "No tasks are left in the backlog — this is the only work being handled right now. If this is a wholly new capability, adding it to the backlog means it will be built automatically right after this."
+  const idleText = tracker.kind === "linear" ? `No task in Linear's Ready status (${tracker.linear.projectName})` : "No tasks left in the backlog"
   let announced = null
   // The whole codebase is audited first; findings come back as a backlog
   // task, which the main loop then builds like any other.
@@ -5065,22 +5087,34 @@ async function standByUntilNewTask() {
   // since that may have changed the code.
   await buildAndroidApk()
   await buildIosApp()
-  if (queueAndroidBuildFix() || queueMobileBackendFix()) return // a broken build, or the backend blocks the app — fixed as a task first
-  while (!getNextBacklogTask()) {
+  if (await queueAndroidBuildFix() || await queueMobileBackendFix()) return // a broken build, or the backend blocks the app — fixed as a task first
+  while (!(await nextTaskOrNull())) {
     const pendingCount = readChatLog().filter((e) => e.from === "human" && e.status === "pending").length
     const idleEvent = pendingCount ? "orchestrator-idle-notes-pending" : "orchestrator-idle"
     if (idleEvent !== announced) {
       emitEvent(idleEvent, "orchestrator", pendingCount
-        ? `No tasks left in the backlog — ${pendingCount} pending note(s) waiting.`
-        : "No tasks left in the backlog — nothing more to build.")
+        ? `${idleText} — ${pendingCount} pending note(s) waiting.`
+        : tracker.kind === "linear" ? `${idleText} — move a task to Ready for agents to start it.` : `${idleText} — nothing more to build.`)
       announced = idleEvent
     }
-    const answer = (await askUserInput(
-      pendingCount
-        ? `No tasks left in the backlog. You have ${pendingCount} pending note(s) — run one from the Chat tab, address them all, or type a new request.`
-        : "No tasks left in the backlog. Type a request for the orchestrator (a bug, a change, a new feature) whenever you like.",
-      { choices: pendingCount ? [{ label: "Address all notes", value: ADDRESS_NOTES_SENTINEL }] : null, acceptsNotes: true },
-    )).trim()
+    // With Linear, a task can show up in Ready at any moment, not only after
+    // an answer here: checked every TRACKER_POLL_MS, and the question below
+    // is answered (blank → the loop re-checks) as soon as one does.
+    const wake = {}
+    const poll = tracker.kind === "linear"
+      ? setInterval(async () => { if (await nextTaskOrNull()) wake.answer?.("") }, TRACKER_POLL_MS)
+      : null
+    let answer
+    try {
+      answer = (await askUserInput(
+        pendingCount
+          ? `${idleText}. You have ${pendingCount} pending note(s) — run one from the Chat tab, address them all, or type a new request.`
+          : `${idleText}. Type a request for the orchestrator (a bug, a change, a new feature) whenever you like.`,
+        { choices: pendingCount ? [{ label: "Address all notes", value: ADDRESS_NOTES_SENTINEL }] : null, acceptsNotes: true, handle: wake },
+      )).trim()
+    } finally {
+      if (poll) clearInterval(poll)
+    }
     if (!answer) continue
 
     if (answer.startsWith(ADDRESS_SINGLE_NOTE_PREFIX)) {
@@ -5106,10 +5140,10 @@ async function standByUntilNewTask() {
       if (result.handled) markSingleChatLogAddressed(answer, result.reply)
     }
     announced = null // re-announce where things stand after the work
-    if (!getNextBacklogTask()) { // a new task rebuilds when the backlog is done again
+    if (!(await nextTaskOrNull())) { // a new task rebuilds when the backlog is done again
       await buildAndroidApk()
       await buildIosApp()
-      if (!queueAndroidBuildFix()) queueMobileBackendFix() // a queued fix task ends this loop
+      if (!(await queueAndroidBuildFix())) await queueMobileBackendFix() // a queued fix task ends this loop
     }
   }
 }
@@ -5333,7 +5367,12 @@ async function main() {
 
   ensurePlanDirAndBacklog()
 
-  log("No issue tracker configured for this project — using local plan-file approval only.")
+  await initTracker()
+  if (process.argv.includes("--export-backlog")) {
+    await exportBacklogFromLinear()
+    process.exit(0)
+  }
+  if (tracker.kind === "file") log(`Tasks come from ${BACKLOG_FILE} — no issue tracker connected.`)
   if (orchestratorConfig.designSource === "DESIGNER_AGENT") {
     log("Design source: Designer agent — establishing the visual system once, before the first task.")
     await runDesignerIfNeeded()
@@ -5347,7 +5386,14 @@ async function main() {
 
   let loopCount = 0
   while (true) {
-    const task = getNextBacklogTask()
+    let task
+    try {
+      task = await tracker.next()
+    } catch (e) {
+      warn(`Couldn't read the next task from Linear (${e.message}) — trying again in ${TRACKER_POLL_MS / 1000}s.`)
+      await new Promise((r) => setTimeout(r, TRACKER_POLL_MS))
+      continue
+    }
     if (!task) {
       banner("NO MORE TODO TASKS — STANDING BY")
       await standByUntilNewTask()
@@ -5358,11 +5404,29 @@ async function main() {
     const createBranchPerTask = getCreateBranchPerTask() && BASE_BRANCH !== "main" && BASE_BRANCH !== "master"
 
     loopCount += 1
-    banner(`LOOP ${loopCount} · ${task.title}`)
-    log(`Picked task from backlog: ${task.title}`)
+    const issueRef = tracker.describe(task)
+    banner(`LOOP ${loopCount} · ${issueRef ? `${issueRef.identifier} · ` : ""}${task.title}`)
+    log(`Picked task ${issueRef ? `${issueRef.identifier} from Linear (${issueRef.url})` : "from backlog"}: ${task.title}`)
     currentTaskTitle = task.title
-    currentTaskProgress = getBacklogProgress(task)
+    currentTaskLink = issueRef
+    currentTaskProgress = tracker.progress ? await tracker.progress(task) : null
     emitEvent("picking-next-task", null, task.title)
+
+    // Tracker: In Progress, assigned to the orchestrator, watched for being
+    // pulled back (→ TaskCancelledError, caught at the end of this loop body).
+    activeTask = { task, assignee: "orchestrator", doneGate: null, seenComments: new Set() }
+    await trackerUpdate(`start ${task.identifier}`, async () => {
+      await tracker.moveTo(task, "inProgress")
+      await tracker.assign(task, "orchestrator")
+      await tracker.comment(task, "Picked up by the agents — planning starts now.")
+    })
+    // Description, every comment so far and their screenshots, for the
+    // planner and the agents; comments after this arrive via the watcher.
+    for (const id of (await refreshIssueContext(task)) || []) activeTask.seenComments.add(id)
+    if (task.contextFile) log(`What the team wrote on ${task.identifier} (description, comments, screenshots): ${task.contextFile}`)
+    const stopWatching = startTaskWatcher(task)
+    const branchNameIfStopped = createBranchPerTask ? `${BASE_BRANCH}-tasks/${task.slug}` : BASE_BRANCH
+    try {
 
     // Surfaces a queued note right at this natural pause point, instead of
     // it silently riding along unseen through this entire task's build
@@ -5423,6 +5487,7 @@ async function main() {
 
     if (!existsSync(REPORTS_DIR)) mkdirSync(REPORTS_DIR, { recursive: true })
 
+    resumeStoppedTaskWork(task, createBranchPerTask, branchNameIfStopped, BASE_BRANCH)
     let state = loadTaskState(task.slug)
     // A plan silently rubber-stamped while the gate was OFF (state.autoApproved)
     // shouldn't stay treated as "reviewed" forever once a human turns the gate
@@ -5508,7 +5573,18 @@ async function main() {
         saveTaskState(task.slug, state)
       }
       writeFileSync(LATEST_PLAN_FILE, readFileSync(planPath, "utf-8"), "utf-8")
+      // Plan gate: the plan goes on the issue and the issue to the owner
+      // while it waits; no extra board status (the issue stays In Progress).
+      const planGated = !getAutoApprovePlans()
+      if (planGated) {
+        activeTask.assignee = "owner"
+        await trackerUpdate(`post the plan on ${task.identifier}`, async () => {
+          await tracker.assign(task, "owner")
+          await tracker.comment(task, `Plan ready for your review — approve it (or send changes) in the agent dashboard. Saved as ${planPath}.\n\n${readFileSync(planPath, "utf-8")}`)
+        })
+      }
       await reviewPlanUntilApproved({ task, prd, planPath, userInstructions })
+      if (planGated) await setTaskAssignee("orchestrator")
       // Records whether this approval was a silent auto-accept (gate off) or
       // a real human APPROVED — see needsGateRecheck above, which reads this
       // back to decide whether a resumed task still needs to ask again.
@@ -5598,11 +5674,12 @@ async function main() {
     // ── Step: Frontend ──────────────────────────────────────────────────────
     if (inScope(task, "frontend")) {
       emitEvent("agent-start", "frontend")
+      await setTaskAssignee("frontend")
       await runAgent({
         systemPrompt: "agents/frontend/CLAUDE.md",
         input: [
           `You are the Frontend Agent.`,
-          `Task: ${task.title}`,
+          `Task: ${task.title}`, ...taskContextLines(task),
           `Task id: ${tickets.frontend.id}`,
           designSourceGuidance(),
           `Approved plan: ${planPath}`,
@@ -5628,6 +5705,7 @@ async function main() {
     // events would just be redundant noise.
     const backendKeysInScope = BACKEND_SERVICE_KEYS.filter((k) => inScope(task, k))
     emitEvent(backendKeysInScope.length > 0 ? "agent-start" : "agent-skip", "backend", null, backendKeysInScope)
+    if (backendKeysInScope.length) await setTaskAssignee(backendKeysInScope[0])
     log("Launching backend agents (only those in scope, in parallel)...")
 
     await Promise.all(BACKEND_SERVICE_KEYS.map((key) => {
@@ -5642,7 +5720,7 @@ async function main() {
         systemPrompt: "agents/backend/CLAUDE.md",
         input: [
           `You are the Backend Agent.`,
-          `Task: ${task.title}`,
+          `Task: ${task.title}`, ...taskContextLines(task),
           `Task id: ${tickets[ck].id}`,
           `Service: ${key}`,
           `Port: ${BACKEND_PORTS[ck]}`,
@@ -5727,6 +5805,7 @@ async function main() {
     // agents left — and always back to the regular one afterwards, however
     // verification ends.
     await switchToVerificationDb()
+    if (qaInScope || securityInScope) await setTaskAssignee(qaInScope ? "qa" : "security")
     try {
       for (let round = 0; ; round += 1) {
         try {
@@ -5772,7 +5851,7 @@ async function main() {
                 { label: "I fixed it myself — re-check", value: "r" },
                 { label: "Accept the risk — continue", value: "a" },
                 { label: "Stop the run", value: "s" },
-              ] },
+              ], trackerWait: "blocked" },
             )
             choice = answer.trim().toLowerCase()[0] || "f"
             if (choice === "s") throw e
@@ -5894,7 +5973,7 @@ async function main() {
           systemPrompt: "agents/qa/CLAUDE.md",
           input: [
             `You are the QA Agent.`,
-            `Task: ${task.title}`,
+            `Task: ${task.title}`, ...taskContextLines(task),
             `Task id: ${tickets.qa.id}`,
             `Approved plan: ${planPath}`,
             `API contracts:`,
@@ -5930,7 +6009,7 @@ async function main() {
           systemPrompt: "agents/security/CLAUDE.md",
           input: [
             `You are the Security Agent.`,
-            `Task: ${task.title}`,
+            `Task: ${task.title}`, ...taskContextLines(task),
             `Task id: ${tickets.security.id}`,
             `Approved plan: ${planPath}`,
             `API contracts:`,
@@ -6003,7 +6082,7 @@ async function main() {
             systemPrompt: t.systemPrompt,
             input: [
               `You are the ${t.label}.`,
-              `Task: ${task.title}`,
+              `Task: ${task.title}`, ...taskContextLines(task),
               ...t.extraInput,
               `Approved plan: ${planPath}`,
               ``,
@@ -6080,11 +6159,31 @@ async function main() {
     }
 
     emitEvent("agent-back", "orchestrator")
-    await waitForApprovalWithChat({ task, tickets, planPath })
+    // Done gate. Gated: the issue waits in In Review, assigned to the owner —
+    // moving it to Done in Linear (the watcher answers for you) or APPROVED
+    // in the dashboard, whichever comes first, approves it.
+    if (!getAutoApproveDone()) {
+      activeTask.assignee = "owner"
+      await trackerUpdate(`move ${task.identifier} to review`, async () => {
+        await tracker.moveTo(task, "inReview")
+        await tracker.assign(task, "owner")
+        await tracker.comment(task, "Finished — QA and Security passed. Waiting for your approval: move this issue to Done, or press APPROVED in the agent dashboard.")
+      })
+    }
+    activeTask.doneGate = {}
+    await waitForApprovalWithChat({ task, tickets, planPath, handle: activeTask.doneGate })
+    activeTask.doneGate = null
+    stopWatching()
     printCostTable(task.title)
 
     await markPlanStatus(planPath, "done")
-    markBacklogTaskDone(task)
+    if (tracker.kind === "file") markBacklogTaskDone(task)
+    else {
+      await trackerUpdate(`move ${task.identifier} to Done`, async () => {
+        await tracker.moveTo(task, "done")
+        await tracker.comment(task, `Done. Plan: ${planPath}. Reports: ${[...new Set(Object.values(reports))].join(", ")}.`)
+      })
+    }
     clearTaskState(task.slug)
     commitTaskChanges(task, branchName)
     openChangedFilesInEditor()
@@ -6099,6 +6198,15 @@ async function main() {
     printCostTable(task.title)
     log(`Task complete: ${task.title}`)
     emitEvent("task-done", null, task.title)
+    } catch (e) {
+      stopWatching()
+      activeTask = null
+      if (!(e instanceof TaskCancelledError)) throw e
+      await handleTaskCancelled(task, branchNameIfStopped, createBranchPerTask, BASE_BRANCH)
+      continue
+    }
+    activeTask = null
+    currentTaskLink = null
   }
 }
 
@@ -6302,6 +6410,445 @@ function markBacklogTaskDone(task) {
   writeFileSync(BACKLOG_FILE, lines.join("\n"), "utf-8")
 }
 
+// ─── Task tracker ─────────────────────────────────────────────────────────────
+// Where tasks come from and where their progress shows: Linear (when the
+// project picked it — linear-tracker.js), else the .plan/000-backlog.md
+// checklist. The main loop only talks to `tracker`; the file tracker's
+// status/assign/comment calls are no-ops, so the loop behaves exactly as it
+// always did for a project without Linear.
+let tracker = null
+const LINEAR_IMPORT_STATE = `${STATE_DIR}/linear-import.json`
+// Where the orchestrator's chat turns write new tasks when Linear is the
+// tracker — it has no Linear key (by design), so the engine creates the
+// issues from this file right after the turn (drainTaskInbox).
+const TASK_INBOX_FILE = `${PLAN_DIR}/inbox.md`
+const TRACKER_POLL_MS = Number(process.env.AGENT_HUB_TRACKER_POLL_MS) || 30000
+
+// tracker.next() that treats a Linear hiccup as "nothing ready yet".
+async function nextTaskOrNull() {
+  try {
+    return await tracker.next()
+  } catch (e) {
+    warn(`Couldn't check Linear for ready tasks (${e.message}) — will check again.`)
+    return null
+  }
+}
+
+function appendBacklogLine(line) {
+  ensurePlanDirAndBacklog()
+  const text = existsSync(BACKLOG_FILE) ? readFileSync(BACKLOG_FILE, "utf-8") : "# Prioritized Backlog\n\n"
+  writeFileSync(BACKLOG_FILE, `${text}${text.endsWith("\n") ? "" : "\n"}${line}\n`, "utf-8")
+}
+
+function backlogLineFor({ title, body = "", scope = "", cmd = "" }) {
+  const clean = (s) => String(s).replace(/\|/g, "/").replace(/\r?\n/g, " ").trim()
+  return `- [ ] ${clean(title)}${body ? ` — ${clean(body)}` : ""}${scope ? ` | scope: ${scope}` : ""}${cmd ? ` | cmd: ${cmd}` : ""}`
+}
+
+const fileTracker = {
+  kind: "file",
+  async validate() { return [] },
+  async next() { return existsSync(BACKLOG_FILE) ? getNextBacklogTask() : null },
+  async progress(task) { return getBacklogProgress(task) },
+  async status() { return { role: "inProgress" } },
+  isActiveRole() { return true },
+  async moveTo(task, role) { if (role === "done") markBacklogTaskDone(task) },
+  async assign() {},
+  async comment() {},
+  // No green-light column in a file: a task added here runs as soon as the
+  // loop reaches it, as it always has.
+  async add(spec) {
+    appendBacklogLine(backlogLineFor(spec))
+    return { ready: true }
+  },
+  async startExisting() { return null },
+  async hasOpenTask(titleIncludes) {
+    return existsSync(BACKLOG_FILE) && readFileSync(BACKLOG_FILE, "utf-8").split("\n").some((l) => /^\s*-\s*\[ \]/.test(l) && l.includes(titleIncludes))
+  },
+  async doneCount() {
+    return existsSync(BACKLOG_FILE) ? (readFileSync(BACKLOG_FILE, "utf-8").match(/^\s*-\s*\[[xX]\]/gm) || []).length : 0
+  },
+  async overview() {
+    if (!existsSync(BACKLOG_FILE)) return []
+    return readFileSync(BACKLOG_FILE, "utf-8").split("\n")
+      .map((line) => line.trim().match(/^-\s*\[( |x|X)\]\s*(.+)$/))
+      .filter(Boolean)
+      .map((m) => ({ done: m[1].toLowerCase() === "x", title: m[2].split("|")[0].trim() }))
+  },
+  describe() { return null },
+}
+
+// The project's "linear" block, or null when Linear isn't its tracker. A
+// config the setup chat wrote without copying the block (it lives in
+// .setup-config.json first) gets it copied in here.
+function linearSettings() {
+  const config = loadOrchestratorConfig()
+  if (config.linearEnabled === false) return null
+  if (config.linear) return config.linear
+  let setup = null
+  try { setup = JSON.parse(readFileSync(".setup-config.json", "utf-8")) } catch {}
+  if (setup?.issueTracker === "Linear" && setup.linear) {
+    writeFileSync(ORCHESTRATOR_CONFIG_PATH, JSON.stringify({ ...config, linearEnabled: true, linear: setup.linear }, null, 2) + "\n", "utf-8")
+    log(`Copied the Linear settings from .setup-config.json into ${ORCHESTRATOR_CONFIG_PATH}.`)
+    return setup.linear
+  }
+  if (config.linearEnabled || setup?.issueTracker === "Linear") {
+    warn(`Linear is this project's tracker but it was never connected (no team/project/status mapping) — tasks come from ${BACKLOG_FILE} until it is. Connect it: ${linearSetupCommand()}`)
+  }
+  return null
+}
+
+function linearSetupCommand() {
+  return `node "${join(PACKAGE_DIR, "linear-setup.js")}"   (run it in the project folder)`
+}
+
+async function initTracker() {
+  const settings = linearSettings()
+  if (!settings) {
+    tracker = fileTracker
+    return
+  }
+  const keys = readLinearKeys()
+  if (!keys.owner) {
+    const ignoreProblem = ensureKeyFileIgnored() // before the human creates the file
+    await abortRun([`Linear is this project's tracker, but there's no key in ${resolve(LINEAR_ENV_PATH)}.`, ...LINEAR_TOKEN_STEPS, ...(ignoreProblem ? [`⚠ ${ignoreProblem}`] : [])].join("\n"))
+  }
+  tracker = createLinearTracker(settings, keys, {
+    slugify,
+    parseScope,
+    backendServiceKeys: () => BACKEND_SERVICE_KEYS,
+    ownCommentsPath: `${STATE_DIR}/linear-own-comments.json`,
+  })
+  let problems
+  try {
+    problems = await tracker.validate()
+  } catch (e) {
+    await abortRun(e.kind === "bad-token"
+      ? [`Linear rejected the key in ${resolve(LINEAR_ENV_PATH)} (${e.message}).`, ...LINEAR_TOKEN_STEPS].join("\n")
+      : `Couldn't check the Linear board (${e.message}). Fix the connection and run again.`)
+  }
+  if (problems.length) {
+    await abortRun([
+      `The Linear setup no longer matches the board — not starting on a stale mapping:`,
+      ...problems.map((p) => `  - ${p}`),
+      `Map it again: ${linearSetupCommand()}`,
+    ].join("\n"))
+  }
+  log(`Tasks come from Linear: project "${settings.projectName}" (team ${settings.teamName}). Agents take only issues in the Ready status — move an issue there to start it.`)
+  await importBacklogIntoLinear()
+}
+
+// First run with Linear: the backlog setup generated becomes Linear issues
+// in Ready (setup's own tasks start right away — the human approved that
+// list during setup), in file order, then the file is deleted. Resumable:
+// lines already imported are recorded, so a failure halfway never
+// duplicates issues on the rerun.
+async function importBacklogIntoLinear() {
+  if (!existsSync(BACKLOG_FILE)) return
+  const entries = readFileSync(BACKLOG_FILE, "utf-8").split("\n").map((line) => ({ line: line.trim(), parsed: parseBacklogLine(line) })).filter((e) => e.parsed && !e.parsed.done)
+  let imported = {}
+  try { imported = JSON.parse(readFileSync(LINEAR_IMPORT_STATE, "utf-8")) } catch {}
+  const todo = entries.filter((e) => !imported[e.line])
+  if (todo.length) log(`Moving ${todo.length} task(s) from ${BACKLOG_FILE} to Linear (Ready for agents)...`)
+  for (const [i, { line, parsed }] of entries.entries()) {
+    if (imported[line]) continue
+    const issue = await tracker.add({ ...parsed, ready: true, sortOrder: i })
+    imported[line] = issue.identifier
+    mkdirSync(STATE_DIR, { recursive: true })
+    writeFileSync(LINEAR_IMPORT_STATE, JSON.stringify(imported, null, 2))
+    log(`  ${issue.identifier} — ${parsed.title}`)
+  }
+  rmSync(BACKLOG_FILE)
+  rmSync(LINEAR_IMPORT_STATE, { force: true })
+  // Committed on its own, right away — left in the working tree, the
+  // deletion would ride along with the first task's changes (onto its
+  // branch, or into its stash if it's stopped — and a stash pop brings the
+  // file back, so the next start would import every task a second time).
+  if (GIT_ENABLED) {
+    git(["add", "-A", "--", BACKLOG_FILE])
+    git(["commit", "-m", `Tasks moved to Linear (${tracker.linear.projectName})`, "--", BACKLOG_FILE])
+  }
+  if (entries.length) {
+    appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `📋 Moved ${entries.length} task(s) from the backlog file to Linear (${tracker.linear.projectName}), all in Ready — they start now, in order. New tasks you add go to Backlog and wait for you to move them to Ready.`, status: "addressed" })
+  }
+}
+
+// `--export-backlog`: Linear → .plan/000-backlog.md, so a project can stop
+// using Linear (set "linearEnabled": false) without losing its task list.
+async function exportBacklogFromLinear() {
+  if (tracker.kind !== "linear") {
+    log(`Linear isn't this project's tracker — nothing to export.`)
+    return
+  }
+  const items = (await tracker.overview()).filter((t) => !t.canceled)
+  ensurePlanDirAndBacklog()
+  const lines = items.map((t) => {
+    const scope = t.scope ? (t.scope.size ? [...t.scope].join(",") : "none") : ""
+    return backlogLineFor({ title: `${t.identifier} ${t.title}`, body: t.description, scope, cmd: t.cmd || "" }).replace("- [ ]", t.done ? "- [x]" : "- [ ]")
+  })
+  writeFileSync(BACKLOG_FILE, `# Prioritized Backlog\n\nExported from Linear (${tracker.linear.projectName}) on ${new Date().toISOString().slice(0, 10)}.\n\n${lines.join("\n")}\n`, "utf-8")
+  log(`Exported ${items.length} task(s) to ${BACKLOG_FILE}. To run from it, set "linearEnabled": false in ${ORCHESTRATOR_CONFIG_PATH}.`)
+}
+
+// What the team wrote on a Linear task (description, comments, screenshots)
+// is written to docs/issues/<KEY>/issue.md when the task is picked up and
+// rewritten when a new comment arrives. Not committed (it's a copy of
+// Linear, and screenshots can show private data) — see RUNTIME_GIT_PATHS.
+const ISSUE_CONTEXT_DIR = "docs/issues"
+
+async function refreshIssueContext(task) {
+  if (tracker?.kind !== "linear") return null
+  try {
+    const { path, commentIds } = await tracker.writeIssueContext(task, `${ISSUE_CONTEXT_DIR}/${task.identifier}`)
+    task.contextFile = path
+    return commentIds
+  } catch (e) {
+    warn(`Linear: couldn't read ${task.identifier}'s description and comments (${e.message}) — the agents work from its title and description only.`)
+    return null
+  }
+}
+
+// One input line for the planner and each agent, when the task came from Linear.
+function taskContextLines(task) {
+  return task?.contextFile
+    ? [`Everything the team wrote on this task in Linear — description, every comment, screenshots: ${task.contextFile}. Read it, and open every "[attached image: …]" file it lists, before you start.`]
+    : []
+}
+
+// A comment someone added in Linear while the task runs. At the done gate it
+// is the human's feedback on the finished work (handled right away, like a
+// message typed there); anywhere else it is queued like a dashboard note,
+// for the next checkpoint.
+function deliverLinearComment(task, comment) {
+  const text = `Comment from ${comment.author} on ${task.identifier} in Linear: ${comment.body}`
+  if (activeTask?.doneGate?.answer) {
+    log(`New comment on ${task.identifier} while it waits for review — handling it as your feedback.`)
+    activeTask.doneGate.answer(text)
+    return
+  }
+  const ts = new Date().toISOString()
+  const line = text.replace(/\r?\n+/g, " ")
+  if (!existsSync("docs")) mkdirSync("docs", { recursive: true })
+  const existing = existsSync(NOTES_FILE) ? readFileSync(NOTES_FILE, "utf-8") : ""
+  appendFileSync(NOTES_FILE, `${existing ? "\n" : ""}- [${ts}] ${line}\n`)
+  appendChatLog({ ts, from: "human", text: line, status: "pending" })
+  log(`New comment on ${task.identifier} in Linear — queued for the next checkpoint.`)
+}
+
+// Fire-and-forget tracker updates: a Linear hiccup must never stop the
+// build — it's reported once and the work goes on.
+function trackerUpdate(label, fn) {
+  if (!tracker || tracker.kind === "file") return Promise.resolve()
+  return Promise.resolve().then(fn).catch((e) => warn(`Linear: couldn't ${label} (${e.message}) — continuing; the board may be behind.`))
+}
+
+// The task the loop is working on right now, for the tracker watcher and
+// the human-wait hooks. assignee: who it's assigned to while work goes on.
+let activeTask = null
+
+function setTaskAssignee(agentKey) {
+  if (!activeTask) return
+  activeTask.assignee = agentKey
+  const task = activeTask.task
+  return trackerUpdate(`assign ${task.identifier} to ${agentKey}`, () => tracker.assign(task, agentKey))
+}
+
+// A question the task can't continue without → Blocked + the owner, and
+// back to In Progress + whoever had it once it's answered.
+function noteTrackerWait(waiting, prompt = "") {
+  if (!activeTask || tracker?.kind !== "linear" || taskCancel) return
+  const { task } = activeTask
+  if (waiting) {
+    trackerUpdate(`mark ${task.identifier} blocked`, async () => {
+      await tracker.moveTo(task, "blocked")
+      await tracker.assign(task, "owner")
+      await tracker.comment(task, `Waiting for your answer in the agent dashboard:\n\n> ${prompt.trim().replace(/\n/g, "\n> ")}`)
+    })
+  } else {
+    trackerUpdate(`move ${task.identifier} back to in progress`, async () => {
+      await tracker.moveTo(task, "inProgress")
+      await tracker.assign(task, activeTask?.assignee || "orchestrator")
+    })
+  }
+}
+
+// While a task runs, checks its issue every TRACKER_POLL_MS: moved out of
+// the agents' statuses → stop; moved to Done while the done gate waits →
+// that's the approval.
+function startTaskWatcher(task) {
+  if (tracker.kind !== "linear") return () => {}
+  let warned = false
+  const timer = setInterval(async () => {
+    if (!activeTask || taskCancel) return
+    let status
+    try {
+      status = await tracker.status(task)
+      warned = false
+    } catch (e) {
+      if (!warned) warn(`Linear: couldn't check ${task.identifier}'s status (${e.message}) — will keep trying.`)
+      warned = true
+      return
+    }
+    if (status.role === "done" && activeTask.doneGate) {
+      log(`${task.identifier} was moved to Done in Linear — taking that as the approval.`)
+      activeTask.doneGate.answer?.("APPROVED")
+      return
+    }
+    if (!tracker.isActiveRole(status.role)) {
+      cancelCurrentTask(`${task.identifier} was moved to "${status.name}" in Linear`)
+      return
+    }
+    // New comments people added since the last check.
+    try {
+      const comments = await tracker.humanComments(task, `${ISSUE_CONTEXT_DIR}/${task.identifier}`)
+      const fresh = comments.filter((c) => !activeTask.seenComments.has(c.id))
+      if (!fresh.length) return
+      for (const c of fresh) activeTask.seenComments.add(c.id)
+      await refreshIssueContext(task) // later agents read the whole thread
+      for (const c of fresh) deliverLinearComment(task, c)
+    } catch (e) {
+      if (!warned) warn(`Linear: couldn't read ${task.identifier}'s comments (${e.message}) — will keep trying.`)
+      warned = true
+    }
+  }, TRACKER_POLL_MS)
+  return () => clearInterval(timer)
+}
+
+// Saves what the stopped task did so far and leaves the repo ready for the
+// next task. Resuming later is automatic: the task keeps its saved state
+// (plan, reports) under the same slug, and its branch/stash is picked up
+// when the issue comes back to Ready.
+async function handleTaskCancelled(task, branchName, createBranchPerTask, baseBranch) {
+  const reason = taskCancel?.reason || "it was pulled back"
+  // The agents' processes must be gone before their work is saved — one
+  // still running could keep writing files after the stash/commit.
+  for (let waited = 0; LIVE_LLM_CHILDREN.size && waited < 10000; waited += 500) {
+    killLiveLlmChildren()
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  if (LIVE_LLM_CHILDREN.size) warn(`${LIVE_LLM_CHILDREN.size} agent process(es) didn't exit after the stop — saving the work anyway; check Task Manager for a leftover claude process.`)
+  parallelActiveKeys = null
+  let saved = "No files had changed yet, so there was nothing to save."
+  if (GIT_ENABLED) {
+    try {
+      execSync("git add -A", { stdio: "ignore", windowsHide: true })
+      keepSecretsOutOfCommit()
+      // Only the task's own files — never the orchestrator's housekeeping
+      // (.gitignore entries it adds, the dashboard feed, the lock file):
+      // saved with the task, those come back on resume on top of fresh
+      // copies and the restore fails (confirmed in the end-to-end run).
+      const stagedFiles = git(["diff", "--cached", "--name-only"]).stdout.split("\n").map((l) => l.trim()).filter(Boolean)
+      const engineFiles = stagedFiles.filter(isEngineOwnedPath)
+      const taskFiles = stagedFiles.filter((f) => !isEngineOwnedPath(f))
+      if (engineFiles.length) git(["reset", "-q", "--", ...engineFiles])
+      if (taskFiles.length && createBranchPerTask) {
+        const commit = git(["commit", "-m", `wip: ${[task.identifier, task.title].filter(Boolean).join(" ")}`, "-m", `Stopped — ${reason}. Resumes from here when the task is started again.`, "--", ...taskFiles])
+        if (commit.status !== 0) throw new Error(commit.stderr.trim() || "git commit failed")
+        saved = `Its partial work is committed as work-in-progress on branch '${branchName}'.`
+        gitCheckout(baseBranch)
+      } else if (taskFiles.length) {
+        const stash = git(["stash", "push", "-m", stashLabel(task), "--", ...taskFiles])
+        if (stash.status !== 0) throw new Error(stash.stderr.trim() || "git stash failed")
+        saved = `Its partial work is stashed as "${stashLabel(task)}" (git stash list) and comes back when it resumes.`
+      } else if (createBranchPerTask) {
+        gitCheckout(baseBranch)
+      }
+    } catch (e) {
+      saved = `Its partial work could NOT be saved automatically (${e.message}) — the changes are still in the working tree.`
+    }
+  }
+  await switchToDevelopmentDb().catch(() => {})
+  taskCancel = null
+  const message = `Stopped: ${reason}. ${saved} Move the issue back to Ready for agents to continue from where it stopped.`
+  await trackerUpdate(`comment on ${task.identifier}`, () => tracker.comment(task, message))
+  log(message)
+  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `⏹ "${task.title}" ${message.charAt(0).toLowerCase()}${message.slice(1)}`, status: "addressed" })
+  emitEvent("task-done", null, `Stopped: ${task.title}`)
+}
+
+// Files the orchestrator itself writes as it runs (not a task's work).
+function isEngineOwnedPath(file) {
+  const engineOwned = [".gitignore", LOCK_PATH, LATEST_PLAN_FILE, COST_LOG_TMP_PATH, TASK_INBOX_FILE, ...RUNTIME_GIT_PATHS]
+  return engineOwned.some((pattern) => {
+    if (pattern.endsWith("/")) return file.startsWith(pattern)
+    if (pattern.includes("*")) return new RegExp(`^${pattern.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")}$`).test(file)
+    return file === pattern
+  })
+}
+
+function stashLabel(task) {
+  return `agent-hub: ${task.slug} stopped`
+}
+
+// A stopped task's saved work comes back BEFORE its state is read — the
+// state points at files (the plan) that live in that work. Per-task
+// branches: its branch, if it exists, is checked out. Otherwise: the stash
+// handleTaskCancelled left is popped (on the base branch).
+function resumeStoppedTaskWork(task, createBranchPerTask, branchName, baseBranch) {
+  if (!GIT_ENABLED) return
+  if (createBranchPerTask) {
+    if (git(["rev-parse", "--verify", "--quiet", branchName]).status === 0) createGitBranch(branchName, baseBranch)
+    return
+  }
+  if (execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf-8", windowsHide: true }).trim() !== baseBranch) gitCheckout(baseBranch)
+  restoreStoppedTaskStash(task)
+}
+
+function restoreStoppedTaskStash(task) {
+  try {
+    const list = execSync("git stash list", { encoding: "utf-8", windowsHide: true }).split("\n")
+    const index = list.findIndex((line) => line.includes(stashLabel(task)))
+    if (index === -1) return
+    execSync(`git stash pop "stash@{${index}}"`, { stdio: "ignore", windowsHide: true })
+    log(`Restored the work saved when '${task.title}' was stopped.`)
+  } catch (e) {
+    warn(`Couldn't restore the stashed work for '${task.title}' (${e.message}) — it's still in 'git stash list'.`)
+  }
+}
+
+// Tasks the engine itself finds (security audit fixes, a broken app build).
+// With Linear they go to Backlog for the human to green-light, like any new
+// task; with the backlog file they run right away, as before. Returns true
+// when the task can run now.
+async function queueGeneratedTask(spec, chatText) {
+  const added = await tracker.add({ ...spec, ready: false })
+  const where = added.identifier ? `${added.identifier} in Linear's Backlog — move it to Ready for agents to have it fixed (${added.url})` : "the backlog — it runs now"
+  appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: `${chatText} Added a task to ${where}.`, status: "addressed" })
+  log(`${chatText} Added a task to ${where}.`)
+  return added.ready
+}
+
+// New tasks the orchestrator's chat turn wrote to TASK_INBOX_FILE (Linear
+// only): "- [ ] Title — details | scope: ... | start: now" creates an issue
+// (in Ready only with "start: now", when the human said to start it), and
+// "- start TET-12" green-lights an existing one.
+async function drainTaskInbox() {
+  if (tracker?.kind !== "linear" || !existsSync(TASK_INBOX_FILE)) return
+  const lines = readFileSync(TASK_INBOX_FILE, "utf-8").split("\n").map((l) => l.trim()).filter(Boolean)
+  rmSync(TASK_INBOX_FILE)
+  const done = []
+  const retry = []
+  for (const line of lines) {
+    try {
+      const startExisting = line.match(/^-\s*start\s+([A-Za-z][A-Za-z0-9]*-\d+)\s*$/i)
+      if (startExisting) {
+        const issue = await tracker.startExisting(startExisting[1].toUpperCase())
+        done.push(issue ? `▶ ${issue.identifier} moved to Ready — agents take it next (${issue.url})` : `✕ ${startExisting[1]} isn't in this project`)
+        continue
+      }
+      const parsed = parseBacklogLine(line.replace(/\|\s*start:\s*now\s*/i, ""))
+      if (!parsed) continue
+      const issue = await tracker.add({ ...parsed, ready: /\|\s*start:\s*now/i.test(line) })
+      done.push(`${issue.ready ? "▶" : "📋"} ${issue.identifier} ${parsed.title} — ${issue.ready ? "in Ready, agents take it next" : "in Backlog; move it to Ready for agents when you want it built"} (${issue.url})`)
+    } catch (e) {
+      retry.push(line)
+      done.push(`✕ Couldn't add "${line}" to Linear yet (${e.message}) — kept in ${TASK_INBOX_FILE}; tried again after the next chat turn`)
+    }
+  }
+  if (retry.length) writeFileSync(TASK_INBOX_FILE, `${retry.join("\n")}\n`, "utf-8")
+  if (done.length) appendChatLog({ ts: new Date().toISOString(), from: "orchestrator", text: done.join("\n"), status: "addressed" })
+}
+
 function readAllPlanFiles() {
   if (!existsSync(PLAN_DIR)) return []
   const names = readdirSync(PLAN_DIR)
@@ -6394,9 +6941,9 @@ async function askClaudeForPlan({ task, prd, planPath, previousPlans, userInstru
 
   const input = `Follow planning rules from .rule/planning-rules.md exactly.
 
-Task selected from backlog:
+Task selected from ${task.identifier ? `Linear (${task.identifier}, ${task.issueUrl})` : "backlog"}:
 - title: ${task.title}
-- slug: ${task.slug}
+- slug: ${task.slug}${task.description ? `\n- description (from the issue — the human's own words; treat it as part of the requirements):\n${task.description.split("\n").map((l) => `  ${l}`).join("\n")}` : ""}${taskContextLines(task).map((l) => `\n- ${l} Comments there can change or narrow the task — the latest word from the team wins. Name that file in the plan so every agent reads it too.`).join("")}
 
 Existing plans in .plan:
 ${prevList}
@@ -6651,6 +7198,7 @@ function formatResumeAt(resumeAt, now = new Date()) {
 let sessionLimitWait = null
 
 async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation = agentKey, attempt = 0 }) {
+  throwIfTaskCancelled()
   const kind = lastSpawnError?.kind || "FAILED"
   const raw = (lastSpawnError?.raw || "").trim()
   // Captured right away — lastSpawnError is a single global, and a parallel
@@ -6722,7 +7270,7 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     if (newEmail) {
       log(`Re-authenticated as ${newEmail} — retrying automatically.`)
     } else {
-      await askUserInput(`Still not logged in. Fix it, then press Enter to retry ${label} exactly where it stopped: `, { expectsText: false })
+      await askUserInput(`Still not logged in. Fix it, then press Enter to retry ${label} exactly where it stopped: `, { expectsText: false, trackerWait: "blocked" })
     }
   } else if (AUTO_RETRY_KINDS.has(kind)) {
     // Retries already exhausted — still nothing in the code to fix; the
@@ -6768,9 +7316,9 @@ async function blockAndRetry({ systemPrompt, input, outputFile, doneMarker, labe
     }
     await sessionLimitWait
   } else if (kind === "NOT_INSTALLED") {
-    await askUserInput(`Install the '${llmBin()}' CLI (or fix PATH), then press Enter to retry ${label}: `, { expectsText: false })
+    await askUserInput(`Install the '${llmBin()}' CLI (or fix PATH), then press Enter to retry ${label}: `, { expectsText: false, trackerWait: "blocked" })
   } else {
-    await askUserInput(`Read the error above (also saved in ${statusPath}), fix what it points at, then press Enter to retry ${label}: `, { expectsText: false })
+    await askUserInput(`Read the error above (also saved in ${statusPath}), fix what it points at, then press Enter to retry ${label}: `, { expectsText: false, trackerWait: "blocked" })
   }
 
   const status = readStatus()
@@ -7166,6 +7714,47 @@ async function runLiveAppGateOrThrow(reportPath) {
 // the run really stops, main()'s catch plays it.
 class AgentBlockedError extends Error {}
 
+// ─── Stopping a task that was pulled back in the tracker ──────────────────────
+// When a human moves the running task's issue out of the agents' statuses
+// (back to Backlog, to Canceled, ...), the agents stop: every LLM process is
+// killed, every question the task is waiting on is released, and each await
+// in the task unwinds with TaskCancelledError up to the main loop, which
+// saves the partial work and moves on (handleTaskCancelled).
+class TaskCancelledError extends Error {}
+let taskCancel = null // { reason } while the current task is being stopped
+// Running LLM processes → a function that fails their spawnLlm() call now.
+const LIVE_LLM_CHILDREN = new Map()
+
+function killLiveLlmChildren() {
+  for (const child of LIVE_LLM_CHILDREN.keys()) killProcessTree(child)
+}
+
+function cancelCurrentTask(reason) {
+  if (taskCancel) return
+  taskCancel = { reason }
+  warn(`Stopping the current task — ${reason}.`)
+  emitEvent("attention-needed", "orchestrator", `Stopping the task — ${reason}`)
+  killLiveLlmChildren()
+  // Unwind right away instead of waiting for each process to close: a kill
+  // that lands while the CLI is still starting can miss it, and its call
+  // then waited minutes for the process to finish (confirmed in the
+  // end-to-end run). A second kill a few seconds later catches those.
+  for (const abort of [...LIVE_LLM_CHILDREN.values()]) abort()
+  setTimeout(killLiveLlmChildren, 3000)
+  // Release what the task is waiting on; each answer rejects with TaskCancelledError.
+  for (const item of [...humanInputQueue]) {
+    if (item.settle) item.settle("")
+    else {
+      humanInputQueue.splice(humanInputQueue.indexOf(item), 1)
+      item.resolve("")
+    }
+  }
+}
+
+function throwIfTaskCancelled() {
+  if (taskCancel) throw new TaskCancelledError(taskCancel.reason)
+}
+
 // `retry` (from blockAndRetry): { attempt, sessionId, kind } — when the
 // interrupted run's session id is known (Claude), the retry RESUMES that
 // session instead of starting over: the agent keeps its full context (what
@@ -7176,6 +7765,7 @@ class AgentBlockedError extends Error {}
 // itself — e.g. the full security audit runs as the Security agent on the
 // "security-audit" model. Defaults to the agent's own key.
 async function runAgent({ systemPrompt, input, outputFile, doneMarker, label, agentKey, operation = agentKey, retry = null }) {
+  throwIfTaskCancelled()
   const doneRegex = /^\s*STATUS\s*:\s*DONE/im
   const blockedRegex = /^\s*STATUS\s*:\s*BLOCKED/im
   if (existsSync(outputFile)) {
@@ -7399,6 +7989,9 @@ function stampCallWindow(raw, startedAtMs) {
 }
 
 function spawnLlm(args, stdinText, { agentKey = "", extraEnv = {}, timeoutMs = null } = {}) {
+  // A task pulled back in the tracker launches nothing more — every caller
+  // unwinds to the main loop, which saves the partial work.
+  if (taskCancel) return Promise.reject(new TaskCancelledError(taskCancel.reason))
   lastSpawnError = null
   const bin = llmBin()
   const effectiveTimeout = timeoutMs || IDLE_TIMEOUT_MS
@@ -7429,12 +8022,15 @@ function spawnLlm(args, stdinText, { agentKey = "", extraEnv = {}, timeoutMs = n
   // paths below, and it has no start time to merge parallel calls with.
   const startedAtMs = Date.now()
 
-  return new Promise((settle) => {
+  return new Promise((settle, fail) => {
+    let child
     const resolve = (value) => {
       RUNNING_LLM_CALLS.delete(callId)
+      LIVE_LLM_CHILDREN.delete(child)
+      // Killed because the task was pulled back — not an agent failure to retry.
+      if (taskCancel) return fail(new TaskCancelledError(taskCancel.reason))
       settle((isJson || isStreamJson) ? stampCallWindow(value, startedAtMs) : value)
     }
-    let child
     const directExe = process.platform === "win32" && bin === "claude" ? resolveClaudeExePath() : null
     const hiddenLauncher = join(PACKAGE_DIR, "hidden-console-launcher.ps1")
     if (directExe && existsSync(hiddenLauncher)) {
@@ -7469,6 +8065,10 @@ function spawnLlm(args, stdinText, { agentKey = "", extraEnv = {}, timeoutMs = n
     } else {
       child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], shell: false, env })
     }
+    LIVE_LLM_CHILDREN.set(child, () => {
+      RUNNING_LLM_CALLS.delete(callId)
+      fail(new TaskCancelledError(taskCancel?.reason || "the task was stopped"))
+    })
 
     let stderrText = ""
     child.stderr.on("data", (chunk) => {
@@ -7790,6 +8390,7 @@ const RUNTIME_GIT_PATHS = [
   "docs/ios-build.log",
   "dist/ios/",
   "docs/task-state/",
+  "docs/issues/",
   "docs/cost/.cost-log.json",
 ]
 
@@ -8415,6 +9016,20 @@ function launchOrchestratorChatTurn(systemPromptPath, input, resumeSessionId) {
 // unactioned bug report sit marked "✓ Addressed" in the Chat tab with
 // nothing actually done. On a bad reply, the note is re-queued for the next
 // checkpoint instead of being silently lost or falsely marked done.
+// How a chat turn records a wholly new task. With Linear the orchestrator
+// has no key (by design): it writes TASK_INBOX_FILE and drainTaskInbox()
+// opens the issues — in Backlog, unless the human said to start it now.
+function newTaskInstructions() {
+  if (tracker?.kind !== "linear") {
+    return `- A wholly new capability, not already in the backlog — append a new unchecked item to \`${BACKLOG_FILE}\` in the same format as the existing entries, and say you've added it there rather than building it now.`
+  }
+  return [
+    `- A wholly new capability, not already a task — don't build it now. Tasks live in Linear (project "${tracker.linear.projectName}"); add a line to \`${TASK_INBOX_FILE}\` (create it if missing) in exactly this format: \`- [ ] <short title> — <details> | scope: <comma-separated agent keys>\`. It lands in Linear's Backlog and waits for the human to move it to Ready for agents — say so in your reply.`,
+    `  Only if the human explicitly asked to start it right away, end that line with \` | start: now\` (it then goes straight to Ready).`,
+    `  If the human asks to start an existing Linear task by its key (e.g. "start ${tracker.linear.teamKey || "ABC"}-12"), write the line \`- start <KEY>\` instead.`,
+  ].join("\n")
+}
+
 async function runNoteAddressingTurn(pendingNotes, contextBlock, resumeSessionId, rawLineForRequeue) {
   emitEvent("agent-back", "orchestrator", "Reading a note you left earlier…")
   // Confirmed live: without the design source, a note linking an updated
@@ -8433,7 +9048,7 @@ Address it now: answer it if it's a question, make the change yourself and say w
 If it's a bug report about something an already-DONE task built, a bug is exactly the kind of thing QA should have caught — before re-launching the responsible agent, check that task's own QA report/acceptance criteria for whether this case was ever actually covered. Say what you find. Once the fix is made, re-launch the QA Agent for the relevant ticket to verify it for real — and if the acceptance criteria never covered this case, add it so the same bug can't silently ship again.
 First decide which of these it is:
 - Feedback on an already-built task (a bug in it, a tweak to it) — make the fix, then append a dated entry under an "## Addendum (human notes)" section at the end of that task's own plan file.
-- A wholly new capability, not already in the backlog — append a new unchecked item to \`.plan/000-backlog.md\` in the same format as the existing entries, and say you've added it there rather than building it now.
+${newTaskInstructions()}
 If this changes what's documented in \`docs/PRD.md\`, update that file too — a decision that only exists in a chat reply is one nobody will find later.
 End your response with exactly: STATUS: DONE
 `.trim()
@@ -8498,6 +9113,7 @@ End your response with exactly: STATUS: DONE
     return { handled: false, sessionId: newSessionId }
   }
   log(reply)
+  await drainTaskInbox() // tasks this turn wrote for Linear become issues now
   // Deliberately does NOT mark the chat log itself — callers differ on
   // whether that should close out every pending entry (the combined-blob
   // case) or just the one note this turn was actually about (a single
@@ -8509,9 +9125,11 @@ End your response with exactly: STATUS: DONE
   return { handled: true, sessionId: newSessionId, reply }
 }
 
-async function waitForApprovalWithChat({ task, tickets, planPath }) {
-  if (getAutoApprovePlans()) {
-    log("Feature-done gate: autoApprovePlans is on — auto-approving, no terminal wait.")
+// handle: lets the tracker watcher answer this gate (an issue moved to Done
+// in Linear is the approval).
+async function waitForApprovalWithChat({ task, tickets, planPath, handle = null }) {
+  if (getAutoApproveDone()) {
+    log("Feature-done gate: autoApproveDone is on — auto-approving, no terminal wait.")
     return
   }
 
@@ -8575,6 +9193,7 @@ async function waitForApprovalWithChat({ task, tickets, planPath }) {
     const answer = await askUserInput("orchestrator> ", {
       choices: [{ label: "✅ APPROVED", value: "APPROVED" }],
       acceptsNotes: true, // handles ADDRESS_NOTES_SENTINEL / ADDRESS_SINGLE_NOTE_PREFIX below
+      handle,
     })
     if (answer.trim().toUpperCase() === "APPROVED") return
     // A dedicated, explicit dashboard button (see agent-dashboard.html's
@@ -8638,8 +9257,8 @@ async function waitForApprovalWithChat({ task, tickets, planPath }) {
       ? `
 Current task: ${task.title}
 Plan: ${planPath}
-Task ids (local, no issue tracker): ${JSON.stringify(tickets, null, 2)}
-
+${task.identifier ? `Linear issue: ${task.identifier} (${task.issueUrl})${task.contextFile ? `\nEverything the team wrote on it (description, comments, screenshots): ${task.contextFile} — a "Comment from … in Linear" message below is new feedback on the finished work; open any "[attached image: …]" it carries.` : ""}` : `Task ids (local, no issue tracker): ${JSON.stringify(tickets, null, 2)}`}
+${tracker?.kind === "linear" ? `\nIf the user asks for a wholly new capability (this overrides the backlog-file instruction in your CLAUDE.md):\n${newTaskInstructions()}\n` : ""}
 The user says: "${answer}"
 
 Respond to what they actually said — answer a question if it's a question, make a change if it's an instruction. A plain question (e.g. "how do I get to this page?") is NOT the user saying the task is complete; answer it and keep waiting, don't treat it as approval.
@@ -8659,6 +9278,7 @@ Never use the bare words "approved" or "awaiting approval" anywhere else in your
 `.trim()
 
     const stdout = await launchOrchestratorChatTurn("agents/orchestrator/CLAUDE.md", input, chatSessionId)
+    await drainTaskInbox()
     let parsed = null
     try { parsed = stdout ? JSON.parse(stdout) : null } catch { parsed = null }
     if (parsed?.session_id) chatSessionId = parsed.session_id
@@ -9106,16 +9726,28 @@ let humanInputSeq = 0 // lets the dashboard tell two identically-worded prompts 
 // `handle`: an object that gets an `answer(text)` method, so code (not only
 // the human) can answer this question — the session-limit auto-resume does.
 // Works whether the question is on screen or still queued behind another.
-function askUserInput(prompt, { expectsText = true, choices = null, acceptsNotes = false, handle = null } = {}) {
-  return new Promise((resolve) => {
-    const item = { prompt, expectsText, choices, acceptsNotes, resolve }
+// trackerWait: "blocked" for a question the task can't continue without
+// (not the plan/done gates, which have their own tracker statuses) — the
+// running task's issue moves to Blocked and to the owner while it waits.
+function askUserInput(prompt, { expectsText = true, choices = null, acceptsNotes = false, handle = null, trackerWait = null } = {}) {
+  return new Promise((resolve, reject) => {
+    if (taskCancel) return reject(new TaskCancelledError(taskCancel.reason))
+    if (trackerWait) noteTrackerWait(true, prompt)
+    // A task stopped from the tracker answers every question it was waiting
+    // on with TaskCancelledError instead (see cancelCurrentTask).
+    const finish = (answer) => {
+      if (trackerWait) noteTrackerWait(false)
+      if (taskCancel) reject(new TaskCancelledError(taskCancel.reason))
+      else resolve(answer)
+    }
+    const item = { prompt, expectsText, choices, acceptsNotes, resolve: finish }
     if (handle) {
       handle.answer = (text) => {
         if (item.settle) return item.settle(text)
         const i = humanInputQueue.indexOf(item)
         if (i !== -1) {
           humanInputQueue.splice(i, 1)
-          resolve(text)
+          finish(text)
         }
       }
     }

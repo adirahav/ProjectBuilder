@@ -31,9 +31,10 @@ npm --prefix frontend run dev                            # port 5173
 - As a passenger, submit a seat request and confirm it shows as `pending`
 
 ### 4. Linear (optional)
-- Have your Linear workspace open in browser
-- Set `LINEAR_API_KEY` and `LINEAR_TEAM_ID` in `.mcp.json` / env, or omit them and the loop simulates tickets instead
-- Linear API key: Settings → API → Personal API keys
+- Have your Linear board open in the browser
+- Linear API key: Settings → Security & access → Personal API keys → New key. Put it in `.env.linear` at the project root as `LINEAR_API_KEY=lin_api_...` (gitignored — never paste it anywhere else)
+- Pick Linear in the setup wizard: it connects the key, then you choose the team, the project, which board status is which stage, and the Linear user of each agent
+- Without Linear, tasks run from `.plan/000-backlog.md` as before
 
 ### 5. VSCode / Terminal setup
 - Open the project folder in VSCode
@@ -72,11 +73,11 @@ The orchestrator will:
 Read the plan out loud (30 seconds), then type:
 APPROVED
 
-### Linear Tickets (1 min)
+### Linear Board (1 min)
 
-The script creates 5 tickets for this task: Frontend, Backend — user-management-service, Backend — tour-service, QA, and Security. Switch to browser — show Linear.
-> "Two backend tickets, because we have two independent microservices. They're going to run
-> in parallel — no reason for one to wait on the other."
+Switch to the browser — show the board. The task moved from Ready for Agents to In Progress on its own and is assigned to the agent working on it right now; the plan is posted as a comment.
+> "Agents only take what I put in Ready — that's my green light. Anything new, from me or from
+> the chat, waits in Backlog. If I drag a running task back, the agents stop and save their work."
 
 ### Frontend Agent (4–5 min)
 
@@ -176,7 +177,7 @@ Open `http://localhost:5173`:
 | Problem | Fix |
 |---------|-----|
 | `claude CLI not found` (or not logged in / session limit hit) | Script does NOT fall back to simulation — it prints the reason in red and pauses, waiting for Enter to retry that exact step. Fix the CLI/login/limit, then press Enter in the Orchestrator pane — the demo resumes from where it stopped, nothing is redone |
-| Linear API error | Leave `LINEAR_API_KEY` unset — script simulates tickets |
+| Linear key rejected / mapping out of date | The run stops at start with the reason. Fix the key in `.env.linear`, or remap the board with `node <agent-hub>/development/linear-setup.js` in the project folder |
 | MongoDB connection fails | Check `MONGODB_URI`/`DB_NAME` in both backend `.env.development` files |
 | 401 loops between frontend and backend | Confirm `JWT_SECRET` is identical in both `backend/*/.env.development` files |
 | A seat request never resolves / stays `pending` forever | Check `tour-service` logs — the admin approve action may not be reaching it; confirm the admin JWT is attached |
@@ -197,5 +198,5 @@ Open `http://localhost:5173`:
 | The Loop                       | Lint/build/tests fail → agent self-fixes → re-runs until pass                                            |
 | Contract-first parallelism     | Two microservices built at the same time, to a shared contract, with zero cross-talk needed              |
 | Concurrency as a first-class requirement | Seat-booking race condition is called out explicitly, tested explicitly (AC-7), and audited explicitly (Security agent) |
-| Linear as coordination layer   | Tickets link agents to requirements                                                                      |
+| Linear as the task board       | Agents take only what the human green-lit (Ready), move it through the board, and stop when it's pulled back |
 | Security by design             | Seat status is server-controlled only, never trusted from client input — enforced by contract, checked by the Security agent |

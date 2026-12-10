@@ -27,6 +27,7 @@ export function createFakeLinear({ teams, projects, states, members, issues = []
     ],
     issues: issues.map((i) => ({ ...i })),
     comments: [],
+    labels: [],
     calls: [],
   }
   const me = viewer || db.members[0]
@@ -44,6 +45,7 @@ export function createFakeLinear({ teams, projects, states, members, issues = []
     state: (({ id, name, type }) => ({ id, name, type }))(stateOf(issue.stateId)),
     assignee: issue.assigneeId ? { id: issue.assigneeId, name: issue.assigneeId } : null,
     project: issue.projectId ? { id: issue.projectId, name: db.projects.find((p) => p.id === issue.projectId)?.name } : null,
+    labels: page((issue.labelIds || []).map((id) => db.labels.find((l) => l.id === id)).filter(Boolean).map(({ id, name }) => ({ id, name }))),
   })
   const page = (nodes) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } })
 
@@ -95,6 +97,15 @@ export function createFakeLinear({ teams, projects, states, members, issues = []
         const comment = { id: `c${db.comments.length + 1}`, ...v.input, auth: db.lastAuth, createdAt: new Date(Date.now() + db.comments.length).toISOString(), user: { id: me.id, name: me.name, displayName: me.displayName } }
         db.comments.push(comment)
         return { commentCreate: { success: true, comment: { id: comment.id } } }
+      }
+      case "issueLabels": {
+        const name = v.filter?.name?.eq
+        return { issueLabels: page(db.labels.filter((l) => !name || l.name === name).map(({ id, name, teamId }) => ({ id, name, team: teamId ? { id: teamId } : null }))) }
+      }
+      case "issueLabelCreate": {
+        const label = { id: `l${db.labels.length + 1}`, ...v.input }
+        db.labels.push(label)
+        return { issueLabelCreate: { success: true, issueLabel: { id: label.id, name: label.name } } }
       }
       case "workflowStateCreate": {
         const state = { id: `s-new-${db.states.length}`, position: db.states.length, ...v.input }

@@ -179,7 +179,7 @@ async function main() {
   // doesn't mean skipping the final sign-off on finished work.
   const doneChoice = await askChoice(
     "  And when a task's agents finish and it passes QA and Security, do you want to…",
-    ["Stop and let me approve it before it's marked done (gated)", "Mark it done automatically (ungated)"]
+    ["Stop and let me approve it before it's marked done (gated)", "Don't wait for me — go on to the next task (ungated; with Linear it still waits in In Review for my check)"]
   )
   config.doneApprovalMode = doneChoice.startsWith("Stop") ? "gated" : "ungated"
 

@@ -16,9 +16,9 @@ const LINEAR = {
   members: { owner: "u-owner", orchestrator: "u-orch", frontend: "u-fe", backend: "u-be", qa: "u-qa", security: "u-sec" },
 }
 
-function setup({ issues = [], keys = { owner: "lin_api_owner", agents: {} }, linear = LINEAR, ownCommentsPath = null } = {}) {
+function setup({ issues = [], keys = { owner: "lin_api_owner", agents: {} }, linear = LINEAR, ownCommentsPath = null, handoffsPath = null } = {}) {
   const fake = createFakeLinear({ issues })
-  const tracker = createLinearTracker(linear, keys, { slugify, parseScope, backendServiceKeys: () => ["orders-service"], fetchImpl: fake.fetchImpl, ownCommentsPath })
+  const tracker = createLinearTracker(linear, keys, { slugify, parseScope, backendServiceKeys: () => ["orders-service"], fetchImpl: fake.fetchImpl, ownCommentsPath, handoffsPath })
   return { fake, tracker }
 }
 
@@ -203,4 +203,72 @@ test("overview() lists the project's issues in key order with their status", asy
     ["TET-3", false, true, "Canceled"],
     ["TET-10", true, false, "Done"],
   ])
+})
+
+// ─── human review ────────────────────────────────────────────────────────────
+
+const labelNames = (fake, n) => (fake.db.issues.find((i) => i.number === n).labelIds || []).map((id) => fake.db.labels.find((l) => l.id === id).name)
+
+test("requestHumanReview(): In Review, the owner's, labeled \"Human review\" (label created once), with a comment", async () => {
+  const { fake, tracker } = setup({ issues: [issue(1, "A", "s-ready"), issue(2, "B", "s-ready")] })
+  fake.db.labels.push({ id: "l-bug", name: "Bug", teamId: "t1" })
+  fake.db.issues[0].labelIds = ["l-bug"]
+  const a = await tracker.next()
+  await tracker.requestHumanReview(a, "Needs human review.")
+  const one = fake.db.issues[0]
+  assert.equal(one.stateId, "s-review")
+  assert.equal(one.assigneeId, "u-owner")
+  assert.deepEqual(labelNames(fake, 1), ["Bug", "Human review"])
+  assert.match(fake.db.comments.at(-1).body, /Needs human review/)
+  fake.db.issues[0].stateId = "s-done"
+  const second = await tracker.next()
+  await tracker.requestHumanReview(second, "x")
+  assert.equal(fake.db.labels.filter((l) => l.name === "Human review").length, 1)
+  await tracker.clearHumanReview(second)
+  assert.deepEqual(labelNames(fake, 2), [])
+})
+
+test("an existing workspace-wide \"Human review\" label is reused, not duplicated", async () => {
+  const { fake, tracker } = setup({ issues: [issue(1, "A", "s-ready")] })
+  fake.db.labels.push({ id: "l-ws", name: "Human review", teamId: null })
+  await tracker.requestHumanReview(await tracker.next(), "x")
+  assert.deepEqual(fake.db.issues[0].labelIds, ["l-ws"])
+  assert.equal(fake.db.labels.length, 1)
+})
+
+test("a handed-off issue sent back to Ready is a fix round; Done forgets it", async () => {
+  const handoffsPath = join(mkdtempSync(join(tmpdir(), "handoffs-")), "handoffs.json")
+  const { fake, tracker } = setup({ issues: [issue(1, "A", "s-ready")], handoffsPath })
+  const task = await tracker.next()
+  assert.equal(tracker.reworkInfo(task), null)
+  await tracker.requestHumanReview(task, "x")
+  tracker.recordHandoff(task, { planPath: ".plan/002-a.md" })
+  assert.deepEqual(tracker.awaitingReview().map((i) => i.identifier), ["TET-1"])
+
+  // Still In Review: nothing to pick up, label stays.
+  assert.equal(await tracker.next(), null)
+  assert.deepEqual(labelNames(fake, 1), ["Human review"])
+
+  // The person sends it back — via Backlog first: the label comes off, the record stays.
+  fake.db.issues[0].stateId = "s-backlog"
+  assert.equal(await tracker.next(), null)
+  assert.deepEqual(labelNames(fake, 1), [])
+  assert.deepEqual(tracker.awaitingReview(), [])
+  fake.db.issues[0].stateId = "s-ready"
+  const back = await tracker.next()
+  const rework = tracker.reworkInfo(back)
+  assert.equal(rework.round, 2)
+  assert.equal(rework.previousPlanPath, ".plan/002-a.md")
+
+  // Survives a restart (kept on disk).
+  const again = createLinearTracker(LINEAR, { owner: "k", agents: {} }, { slugify, parseScope, fetchImpl: fake.fetchImpl, handoffsPath })
+  assert.equal(again.reworkInfo(back).round, 2)
+
+  // Round 2 handed off and approved → forgotten.
+  back.rework = rework
+  tracker.recordHandoff(back, { planPath: ".plan/003-a-r2.md" })
+  assert.equal(JSON.parse(readFileSync(handoffsPath, "utf-8"))["i1"].round, 2)
+  fake.db.issues[0].stateId = "s-done"
+  await tracker.next()
+  assert.equal(tracker.reworkInfo(back), null)
 })

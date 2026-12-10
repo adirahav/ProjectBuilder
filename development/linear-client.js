@@ -70,7 +70,8 @@ function errorKind(code, status) {
 }
 
 const ISSUE_FIELDS = `id identifier title url description priority sortOrder
-  state { id name type } assignee { id name } project { id name }`
+  state { id name type } assignee { id name } project { id name }
+  labels { nodes { id name } }`
 
 // apiKey: the owner's key or an agent's. fetchImpl is injectable for tests.
 export function createLinearClient(apiKey, { fetchImpl = fetch, timeoutMs = 30000 } = {}) {
@@ -198,10 +199,12 @@ export function createLinearClient(apiKey, { fetchImpl = fetch, timeoutMs = 3000
     },
 
     // Only the fields passed are changed. assigneeId: null unassigns.
-    async updateIssue(id, { stateId, assigneeId } = {}) {
+    // labelIds replaces the issue's whole label list.
+    async updateIssue(id, { stateId, assigneeId, labelIds } = {}) {
       const input = {}
       if (stateId !== undefined) input.stateId = stateId
       if (assigneeId !== undefined) input.assigneeId = assigneeId
+      if (labelIds !== undefined) input.labelIds = labelIds
       return mutate(
         `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${ISSUE_FIELDS} } } }`,
         { id, input },
@@ -236,6 +239,23 @@ export function createLinearClient(apiKey, { fetchImpl = fetch, timeoutMs = 3000
         `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id } } }`,
         { input: { issueId, body } },
         "commentCreate", "comment",
+      )
+    },
+
+    // Labels with exactly this name — the team's own and workspace-wide ones
+    // (team: null).
+    async labelsNamed(name) {
+      return (await request(
+        `query($filter: IssueLabelFilter) { issueLabels(filter: $filter, first: 50) { nodes { id name team { id } } } }`,
+        { filter: { name: { eq: name } } },
+      )).issueLabels.nodes
+    },
+
+    async createLabel({ teamId, name, color }) {
+      return mutate(
+        `mutation($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { success issueLabel { id name } } }`,
+        { input: { teamId, name, color } },
+        "issueLabelCreate", "issueLabel",
       )
     },
 

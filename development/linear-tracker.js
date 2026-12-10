@@ -9,8 +9,10 @@
 //    Anything new (from the board, the chat, or the engine itself) starts
 //    in Backlog unless the human explicitly said to start it.
 //  - While a task runs, its issue moves through inProgress → (blocked while
-//    waiting on the human) → inReview → done, and is assigned to the Linear
-//    user of whichever agent is working on it right now.
+//    waiting on the human) → inReview, and is assigned to the Linear user of
+//    whichever agent is working on it right now.
+//  - Only a person closes an issue: finished work waits in inReview, the
+//    owner's, labeled "Human review". Sent back to Ready, it's a fix round.
 //  - The orchestration details agents need (which agents run, a command to
 //    run) ride along as plain "agent-hub <key>: <value>" lines at the end of
 //    the description — visible, so a human editing the issue sees them.
@@ -24,6 +26,11 @@ import { createLinearClient } from "./linear-client.js"
 // comment) live here and need the API key to download.
 const LINEAR_UPLOAD_RE = /https:\/\/uploads\.linear\.app\/[^\s)"'<>\]]+/g
 const IMAGE_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg" }
+
+// Put on an issue the agents finished and handed to a person to check, so
+// the board shows at a glance that it waits on a human, not on an agent.
+export const HUMAN_REVIEW_LABEL = "Human review"
+const HUMAN_REVIEW_COLOR = "#eb5757"
 
 const META_RE = /^agent-hub (scope|cmd|url):\s*(.+?)\s*$/i
 
@@ -75,10 +82,40 @@ export function parseBacklogLine(line) {
 const ACTIVE_ROLES = new Set(["ready", "inProgress", "blocked", "inReview"])
 
 // deps: { slugify, parseScope, backendServiceKeys: () => string[], fetchImpl,
-//         ownCommentsPath: where the ids of the engine's own comments are kept }
+//         ownCommentsPath: where the ids of the engine's own comments are kept,
+//         handoffsPath: where the issues handed to a person for review are kept }
 export function createLinearTracker(linear, keys, deps) {
-  const { slugify, parseScope, backendServiceKeys = () => [], fetchImpl, ownCommentsPath = null } = deps
+  const { slugify, parseScope, backendServiceKeys = () => [], fetchImpl, ownCommentsPath = null, handoffsPath = null } = deps
   const owner = createLinearClient(keys.owner, { fetchImpl })
+
+  // Issues the agents finished and handed to a person: issue id →
+  // { identifier, url, title, round, planPath, handedOffAt, labeled }.
+  // Kept until the issue is Done or Canceled, so an issue sent back to Ready
+  // — even after a detour through Backlog — is picked up as a fix round.
+  let handoffs = {}
+  try {
+    if (handoffsPath && existsSync(handoffsPath)) handoffs = JSON.parse(readFileSync(handoffsPath, "utf-8"))
+  } catch {}
+  function saveHandoffs() {
+    if (!handoffsPath) return
+    mkdirSync(dirname(handoffsPath), { recursive: true })
+    writeFileSync(handoffsPath, JSON.stringify(handoffs, null, 2))
+  }
+
+  let reviewLabelId = null
+  async function reviewLabel() {
+    if (reviewLabelId) return reviewLabelId
+    const found = await owner.labelsNamed(HUMAN_REVIEW_LABEL)
+    const usable = found.find((l) => l.team?.id === linear.teamId) || found.find((l) => !l.team)
+    reviewLabelId = usable ? usable.id : (await owner.createLabel({ teamId: linear.teamId, name: HUMAN_REVIEW_LABEL, color: HUMAN_REVIEW_COLOR })).id
+    return reviewLabelId
+  }
+  async function setReviewLabel(issueId, on) {
+    const id = await reviewLabel()
+    const current = ((await owner.issue(issueId)).labels?.nodes || []).map((l) => l.id)
+    if (on === current.includes(id)) return
+    await owner.updateIssue(issueId, { labelIds: on ? [...current, id] : current.filter((x) => x !== id) })
+  }
 
   // The engine's own comments are posted with the owner's key too, so they
   // look like the owner's — told apart by the ids recorded when posting.
@@ -182,6 +219,7 @@ export function createLinearTracker(linear, keys, deps) {
 
     // The next issue the human green-lit, by priority then column order.
     async next() {
+      await tracker.sweepHandoffs().catch(() => {})
       const ready = await owner.issuesInState({ teamId: linear.teamId, projectId: linear.projectId, stateId: linear.states.ready })
       return ready.length ? toTask(ready[0]) : null
     },
@@ -277,6 +315,76 @@ export function createLinearTracker(linear, keys, deps) {
       if (!issue) return null
       await owner.updateIssue(issue.id, { stateId: linear.states.ready })
       return { identifier: issue.identifier, url: issue.url }
+    },
+
+    // The agents are finished; a person checks it. In Review, assigned to the
+    // owner, labeled "Human review", with a comment saying what to do.
+    async requestHumanReview(task, body) {
+      await tracker.moveTo(task, "inReview")
+      await tracker.assign(task, "owner")
+      await setReviewLabel(task.id, true)
+      await tracker.comment(task, body)
+    },
+
+    async clearHumanReview(task) {
+      await setReviewLabel(task.id, false)
+      if (handoffs[task.id]) {
+        handoffs[task.id].labeled = false
+        saveHandoffs()
+      }
+    },
+
+    // Called when the agents moved on without waiting for the person's
+    // verdict (autoApproveDone) — the issue stays theirs to close.
+    recordHandoff(task, { planPath }) {
+      handoffs[task.id] = {
+        identifier: task.identifier,
+        url: task.issueUrl,
+        title: task.title,
+        round: task.rework?.round || 1,
+        planPath,
+        handedOffAt: new Date().toISOString(),
+        labeled: true,
+      }
+      saveHandoffs()
+    },
+
+    // A handed-off issue that came back to Ready: the person sent it back
+    // with comments → a fix round. null for any other issue.
+    reworkInfo(task) {
+      const h = handoffs[task.id]
+      return h ? { round: h.round + 1, previousPlanPath: h.planPath, handedOffAt: h.handedOffAt } : null
+    },
+
+    // Handed-off issues still waiting for the person (for the dashboard).
+    awaitingReview() {
+      return Object.values(handoffs).filter((h) => h.labeled).map(({ identifier, url, title }) => ({ identifier, url, title }))
+    },
+
+    // Done or Canceled → forgotten. Moved anywhere else but In Review → the
+    // "Human review" label comes off (it no longer waits on the person), but
+    // it's remembered, so a later move to Ready still means a fix round.
+    async sweepHandoffs() {
+      for (const [issueId, h] of Object.entries(handoffs)) {
+        let issue
+        try {
+          issue = await owner.issue(issueId)
+        } catch (e) {
+          if (e.kind === "not-found") {
+            delete handoffs[issueId]
+            saveHandoffs()
+          }
+          continue
+        }
+        const closed = issue.state.type === "completed" || issue.state.type === "canceled"
+        const inReview = roleOfState.get(issue.state.id) === "inReview"
+        if (h.labeled && !inReview) {
+          await setReviewLabel(issueId, false).catch(() => {})
+          h.labeled = false
+        }
+        if (closed) delete handoffs[issueId]
+        saveHandoffs()
+      }
     },
 
     async hasOpenTask(titleIncludes) {

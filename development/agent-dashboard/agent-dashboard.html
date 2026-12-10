@@ -248,6 +248,17 @@
      used nowhere else in this UI, on purpose, so this one state reads as
      unmistakably different at a glance. Shown/hidden in poll() alongside
      #respond-box itself (data.awaitingInput). */
+  /* Issues the agents finished and left for a person to check in Linear. */
+  #awaiting-review-banner {
+    margin-top: 10px; padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(235, 87, 87, 0.14);
+    border: 1px solid #eb5757;
+    color: #fca5a5;
+    font-size: 13px;
+  }
+  #awaiting-review-banner[hidden] { display: none; }
+  #awaiting-review-banner a { color: inherit; font-weight: 600; margin-inline-start: 6px; }
   #awaiting-input-banner {
     display: none;
     margin-top: 10px; padding: 8px 12px;
@@ -996,6 +1007,7 @@
     <div id="status-card">
       <div class="label"><span id="dot"></span> &nbsp;<span id="status-label">Live status</span> <span id="status-progress" class="progress-badge"></span> <a id="status-task-link" target="_blank" rel="noopener" hidden></a> <span id="status-task-name"></span></div>
       <div id="awaiting-input-banner">🟢 Waiting for you</div>
+      <div id="awaiting-review-banner" hidden></div>
       <div class="agent-line"><img id="active-icon-img" class="sidebar-avatar" src="/assets/images/orchestrator-agent.png" alt=""><img id="active-icon-img-2" class="sidebar-avatar" style="display:none" alt=""><span id="active-name">orchestrator</span></div>
       <div class="message" id="active-message">Waiting for the loop to start…</div>
       <div class="thinking" id="active-thinking"></div>
@@ -1234,7 +1246,7 @@
     <fieldset>
       <legend>After a task passes QA and Security</legend>
       <label class="live-gates-radio-option"><input type="radio" name="liveAutoApproveDone" value="false"> Stop and let me approve it before it's marked done (gated)</label>
-      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApproveDone" value="true"> Mark it done automatically (ungated)</label>
+      <label class="live-gates-radio-option"><input type="radio" name="liveAutoApproveDone" value="true"> Don't wait for me — go on to the next task (ungated; with Linear it still waits in In Review for my check)</label>
     </fieldset>
     <fieldset>
       <legend>Merging a finished task branch into the base branch</legend>
@@ -3712,6 +3724,19 @@ async function poll() {
     if (data.taskLink) {
       taskLinkEl.textContent = data.taskLink.identifier;
       taskLinkEl.href = data.taskLink.url;
+    }
+
+    // Finished issues waiting for a person's check in Linear — the agents
+    // don't wait for them, so this is only a reminder.
+    const reviewEl = document.getElementById("awaiting-review-banner");
+    const awaiting = Array.isArray(data.awaitingReview) ? data.awaitingReview : [];
+    reviewEl.hidden = !awaiting.length;
+    const reviewHtml = awaiting.length
+      ? `👤 Waiting for your review in Linear (${awaiting.length}):` + awaiting.map((i) => `<a href="${escapeXml(i.url)}" target="_blank" rel="noopener" title="${escapeXml(i.title)}">${escapeXml(i.identifier)}</a>`).join("")
+      : "";
+    if (reviewEl.dataset.html !== reviewHtml) {
+      reviewEl.dataset.html = reviewHtml;
+      reviewEl.innerHTML = reviewHtml;
     }
 
     // Session-limit reset time — a stable banner (not the volatile `message`

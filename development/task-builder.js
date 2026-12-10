@@ -1317,6 +1317,7 @@ function emitEvent(eventType, agentKey, message, keys) {
   status.task = currentTaskTitle
   status.taskProgress = currentTaskProgress
   status.taskLink = currentTaskLink
+  status.awaitingReview = awaitingReviewList()
   status.updatedAt = new Date().toISOString()
   status.lastEvent = {
     seq: eventSeq,
@@ -1340,6 +1341,16 @@ function emitEvent(eventType, agentKey, message, keys) {
 // never clobber a real event before the dashboard's next poll sees it. This
 // is what makes the ring highlight track who's *currently* talking in real
 // time, while `lastEvent` independently tracks discrete moments for audio.
+// Issues the agents finished and left for a person to check (Linear,
+// autoApproveDone) — shown on the dashboard. Safe before the tracker exists.
+function awaitingReviewList() {
+  try {
+    return tracker?.awaitingReview?.() || []
+  } catch {
+    return []
+  }
+}
+
 function writeAgentStatus(agentKey, message) {
   const lastLine = message ? String(message).split("\n").map((l) => l.trim()).filter(Boolean).pop() || "" : ""
   if (!lastLine) return
@@ -5414,11 +5425,23 @@ async function main() {
 
     // Tracker: In Progress, assigned to the orchestrator, watched for being
     // pulled back (→ TaskCancelledError, caught at the end of this loop body).
+    // An issue the agents already finished, that a person checked and sent
+    // back to Ready: a fix round, under its own slug (own plan, reports and
+    // state — the first round's reports would otherwise read as "already done").
+    const rework = tracker.reworkInfo?.(task) || null
+    if (rework) {
+      task.rework = rework
+      task.slug = `${task.slug}-r${rework.round}`
+      log(`${task.identifier} came back from human review — fix round ${rework.round}, working from the review comments.`)
+    }
     activeTask = { task, assignee: "orchestrator", doneGate: null, seenComments: new Set() }
     await trackerUpdate(`start ${task.identifier}`, async () => {
+      if (rework) await tracker.clearHumanReview(task)
       await tracker.moveTo(task, "inProgress")
       await tracker.assign(task, "orchestrator")
-      await tracker.comment(task, "Picked up by the agents — planning starts now.")
+      await tracker.comment(task, rework
+        ? `Back from human review — fix round ${rework.round} starts now, from the comments written since the agents handed it over.`
+        : "Picked up by the agents — planning starts now.")
     })
     // Description, every comment so far and their screenshots, for the
     // planner and the agents; comments after this arrive via the watcher.
@@ -6159,15 +6182,30 @@ async function main() {
     }
 
     emitEvent("agent-back", "orchestrator")
-    // Done gate. Gated: the issue waits in In Review, assigned to the owner —
-    // moving it to Done in Linear (the watcher answers for you) or APPROVED
-    // in the dashboard, whichever comes first, approves it.
-    if (!getAutoApproveDone()) {
+    // Done gate. Only a person closes an issue: it always goes to In Review,
+    // assigned to the owner and labeled "Human review". Gated: the agents
+    // wait — moving it to Done in Linear (the watcher answers for you) or
+    // APPROVED in the dashboard approves it. autoApproveDone: the agents move
+    // on to the next task and the issue waits there for the person; sent
+    // back to Ready with comments, it comes back as a fix round.
+    const reviewGated = !getAutoApproveDone()
+    const reportList = [...new Set(Object.values(reports))].join(", ")
+    if (tracker.kind === "linear") {
       activeTask.assignee = "owner"
-      await trackerUpdate(`move ${task.identifier} to review`, async () => {
-        await tracker.moveTo(task, "inReview")
-        await tracker.assign(task, "owner")
-        await tracker.comment(task, "Finished — QA and Security passed. Waiting for your approval: move this issue to Done, or press APPROVED in the agent dashboard.")
+      await trackerUpdate(`hand ${task.identifier} over for human review`, async () => {
+        await tracker.requestHumanReview(task, [
+          `👤 **Needs human review.** The agents finished${task.rework ? ` fix round ${task.rework.round}` : ""} — QA and Security passed. A person has to check it before it counts as done.`,
+          ``,
+          reviewGated
+            ? `The agents are waiting for you. Approve: move this issue to **Done** (or press APPROVED in the agent dashboard). Changes: write them in the agent dashboard chat.`
+            : [
+                `The agents have moved on to the next task — nothing is blocked on you. When you check it:`,
+                `- Good → move it to **Done**.`,
+                `- Not good → write what's wrong in a comment (screenshots welcome) and move it back to **Ready for Agents**. The agents will do a fix round from your comments.`,
+              ].join("\n"),
+          ``,
+          `What changed: the plan ${planPath}, the reports ${reportList}.`,
+        ].join("\n"))
       })
     }
     activeTask.doneGate = {}
@@ -6178,11 +6216,17 @@ async function main() {
 
     await markPlanStatus(planPath, "done")
     if (tracker.kind === "file") markBacklogTaskDone(task)
-    else {
+    else if (reviewGated) {
+      // A person approved it (Done in Linear, or APPROVED in the dashboard).
       await trackerUpdate(`move ${task.identifier} to Done`, async () => {
         await tracker.moveTo(task, "done")
-        await tracker.comment(task, `Done. Plan: ${planPath}. Reports: ${[...new Set(Object.values(reports))].join(", ")}.`)
+        await tracker.clearHumanReview(task)
+        await tracker.comment(task, `Approved — done. Plan: ${planPath}. Reports: ${reportList}.`)
       })
+    } else {
+      tracker.recordHandoff(task, { planPath })
+      log(`${task.identifier} is waiting for a person in Linear's In Review (label "Human review") — the agents go on with the next task.`)
+      emitEvent("attention-needed", "orchestrator", `${task.identifier} is ready for your review in Linear.`)
     }
     clearTaskState(task.slug)
     commitTaskChanges(task, branchName)
@@ -6518,6 +6562,7 @@ async function initTracker() {
     parseScope,
     backendServiceKeys: () => BACKEND_SERVICE_KEYS,
     ownCommentsPath: `${STATE_DIR}/linear-own-comments.json`,
+    handoffsPath: `${STATE_DIR}/linear-handoffs.json`,
   })
   let problems
   try {
@@ -6945,7 +6990,9 @@ Task selected from ${task.identifier ? `Linear (${task.identifier}, ${task.issue
 - title: ${task.title}
 - slug: ${task.slug}${task.description ? `\n- description (from the issue — the human's own words; treat it as part of the requirements):\n${task.description.split("\n").map((l) => `  ${l}`).join("\n")}` : ""}${taskContextLines(task).map((l) => `\n- ${l} Comments there can change or narrow the task — the latest word from the team wins. Name that file in the plan so every agent reads it too.`).join("")}
 
-Existing plans in .plan:
+${task.rework ? `This is fix round ${task.rework.round} of a task the agents already built: a person checked the result and sent it back. The previous round's plan: ${task.rework.previousPlanPath}. The comments in the issue file written after ${task.rework.handedOffAt} are the reviewer's verdict — plan exactly the fixes they ask for, on top of what is already built. Do not rebuild what already works.
+
+` : ""}Existing plans in .plan:
 ${prevList}
 
 PRD context (first 80 lines):
